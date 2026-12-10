@@ -1,0 +1,18 @@
+[package]
+name = "planetdesk-core"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[dependencies]
+planetdesk-protocol.workspace = true
+prost.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+bytes.workspace = true
+quinn.workspace = true
+rustls.workspace = true
+rcgen.workspace = true
+tokio.workspace = true
+ring = "0.17"

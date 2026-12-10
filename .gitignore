@@ -1,0 +1,23 @@
+work/
+target/
+build/
+.dart_tool/
+
+# scratch
+init.json
+o.txt
+e.txt
+rea_err.txt
+rea_out.txt
+*.json.tmp
+planetdesk/app/android/app/src/main/jniLibs/
+
+
+# Firebase config derived from google-services.json
+planetdesk/app/firebase.env
+planetdesk/app/android/app/google-services.json
+
+
+# Desktop OAuth client secret
+planetdesk/host-oauth.env
+planetdesk/dist/

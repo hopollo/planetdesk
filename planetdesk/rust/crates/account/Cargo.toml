@@ -1,0 +1,13 @@
+[package]
+name = "planetdesk-account"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+description = "Google sign-in, Firebase session and Firestore device list shared by the PC host and desktop app"
+
+[dependencies]
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+ring = "0.17"

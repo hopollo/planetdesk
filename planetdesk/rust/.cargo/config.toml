@@ -1,0 +1,5 @@
+# The MSVC C++ build tools are not installed on this machine, so the workspace
+# targets the GNU toolchain with the mingw-w64 linker that ships in Program Files.
+[target.x86_64-pc-windows-gnu]
+linker = "C:\\Program Files\\mingw64\\bin\\gcc.exe"
+ar = "C:\\Program Files\\mingw64\\bin\\ar.exe"

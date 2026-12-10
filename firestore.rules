@@ -1,0 +1,34 @@
+rules_version = '2';
+// PlanetDesk cloud data: one document per device under the owning user.
+// Trust model: you only ever see
+// your own hosts. Everything not matched below is denied by default, and the
+// public Firebase API key in the apps cannot bypass these checks.
+service cloud.firestore {
+  match /databases/{database}/documents {
+    function isOwner(uid) {
+      return request.auth != null && request.auth.uid == uid;
+    }
+    // Small documents only, so a signed-in account cannot turn the project
+    // into free bulk storage.
+    function smallDoc() {
+      return request.resource.data.keys().size() <= 40;
+    }
+
+    match /users/{uid} {
+      allow read, delete: if isOwner(uid);
+      allow create, update: if isOwner(uid) && smallDoc();
+
+      match /devices/{device} {
+        allow read, delete: if isOwner(uid);
+        allow create, update: if isOwner(uid) && smallDoc();
+
+        // WebRTC signaling: the browser writes an offer, the host (signed into
+        // the same account) writes the answer. Both delete the doc afterwards.
+        match /signal/{session} {
+          allow read, delete: if isOwner(uid);
+          allow create, update: if isOwner(uid) && smallDoc();
+        }
+      }
+    }
+  }
+}

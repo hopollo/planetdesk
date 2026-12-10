@@ -1,0 +1,1273 @@
+//! PlanetDesk controller core: connects to a host, decodes H.264 and exposes
+//! the latest frame through a small C ABI that Flutter consumes via FFI.
+
+// The FFI entry points follow the C ABI: their pointers are validated by the
+// caller contract, not by Rust's type system, so they cannot be `unsafe fn`
+// without breaking the generated Dart bindings.
+#![allow(clippy::not_unsafe_ptr_arg_deref)]
+
+use std::collections::BTreeMap;
+use std::sync::{Arc, Mutex};
+
+// The SPS reader only exists to recover from an Android decoder that cannot
+// reconfigure itself, but its unit tests also run on the desktop.
+#[cfg_attr(not(target_os = "android"), allow(dead_code))]
+mod bitstream;
+mod connect;
+mod decode;
+mod desktop_hook;
+mod devices;
+#[cfg(windows)]
+mod mf_decode;
+mod remote;
+pub use devices::DeviceList;
+pub use remote::Credentials as RemoteCredentials;
+
+#[cfg(target_os = "android")]
+pub mod android_log;
+pub mod ffi;
+#[cfg(target_os = "android")]
+pub mod mediacodec;
+
+pub use connect::{DisplayRow, SessionStats};
+
+/// Win and Alt+Tab capture for the desktop controller.
+///
+/// Windows keeps those keys for itself while the controller window is in front,
+/// so a low-level hook records them and the desktop UI forwards the pairs like
+/// any other key. Everything else still reaches the window normally.
+pub mod hotkeys {
+    /// Installs the hook and starts its message loop. Returns false when the
+    /// hook could not be installed, in which case Win and Alt+Tab stay local.
+    pub fn start() -> bool {
+        crate::desktop_hook::pd_hotkey_start() != 0
+    }
+
+    /// Removes the hook. Safe to call when it was never started.
+    pub fn stop() {
+        let _ = crate::desktop_hook::pd_hotkey_stop();
+    }
+
+    /// Drains queued transitions as `(scancode, down)`, oldest first.
+    pub fn poll() -> Vec<(u32, bool)> {
+        let mut packed = [0i32; 64];
+        // SAFETY: the buffer is owned here and `packed.len()` is its capacity.
+        let count = unsafe {
+            crate::desktop_hook::pd_hotkey_poll(packed.as_mut_ptr(), packed.len() as i32)
+        };
+        let count = count.clamp(0, packed.len() as i32) as usize;
+        packed[..count]
+            .iter()
+            .map(|value| (((*value as u32) >> 1) & 0x1ffff, value & 1 == 1))
+            .collect()
+    }
+}
+
+static LOCAL_CURSOR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+/// Desktop controllers show the local mouse pointer over the picture, so the
+/// host leaves its (one round trip late) pointer out of the video. Touch
+/// controllers keep the default and get the pointer drawn into the stream.
+pub fn set_local_cursor(enabled: bool) {
+    LOCAL_CURSOR.store(enabled, std::sync::atomic::Ordering::Relaxed);
+}
+
+pub fn local_cursor() -> bool {
+    LOCAL_CURSOR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// Receives every decoded host audio chunk (interleaved i16, rate, channels)
+/// on the network thread, so playback never waits on a UI repaint.
+pub type AudioSink = std::sync::Arc<dyn Fn(&[i16], u32, u16) + Send + Sync>;
+static AUDIO_SINK: std::sync::RwLock<Option<AudioSink>> = std::sync::RwLock::new(None);
+
+pub fn set_audio_sink(sink: Option<AudioSink>) {
+    if let Ok(mut slot) = AUDIO_SINK.write() {
+        *slot = sink;
+    }
+}
+
+pub(crate) fn audio_sink() -> Option<AudioSink> {
+    AUDIO_SINK.read().ok().and_then(|s| s.clone())
+}
+
+/// Name this controller sends in its Hello. The host window shows it as
+/// "X is in control", so it must be the phone's own name, not an address.
+static CLIENT_NAME: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_client_name(name: &str) {
+    let name = name.trim();
+    if name.is_empty() {
+        return;
+    }
+    if let Ok(mut guard) = CLIENT_NAME.lock() {
+        *guard = Some(name.to_string());
+    }
+}
+
+pub fn client_name() -> Option<String> {
+    CLIENT_NAME.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// Firebase ID token sent in the Hello. The host refuses a session that does
+/// not prove it belongs to the account the PC is signed into.
+static AUTH_TOKEN: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_auth_token(token: &str) {
+    if let Ok(mut guard) = AUTH_TOKEN.lock() {
+        let token = token.trim();
+        *guard = (!token.is_empty()).then(|| token.to_string());
+    }
+}
+
+pub fn auth_token() -> Option<String> {
+    AUTH_TOKEN.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// Optional connection password set at the host, sent in the Hello.
+static ACCESS_PASSWORD: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_access_password(password: &str) {
+    if let Ok(mut guard) = ACCESS_PASSWORD.lock() {
+        let password = password.trim();
+        *guard = (!password.is_empty()).then(|| password.to_string());
+    }
+}
+
+pub fn access_password() -> Option<String> {
+    ACCESS_PASSWORD.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// Attended assistance credentials: device ID + one-time code shown on the
+/// host. Both are sent in the Hello and cleared before every ordinary connect
+/// so a stale code can never ride along into another session.
+static ASSIST: Mutex<Option<(String, String)>> = Mutex::new(None);
+
+pub fn set_assist(device_id: &str, code: &str) {
+    if let Ok(mut guard) = ASSIST.lock() {
+        let id: String = device_id.chars().filter(char::is_ascii_digit).collect();
+        let code: String = code.chars().filter(char::is_ascii_digit).collect();
+        *guard = (!id.is_empty() && !code.is_empty()).then_some((id, code));
+    }
+}
+
+pub fn assist() -> Option<(String, String)> {
+    ASSIST.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// Signaling relay used for assistance across the internet. The build or the
+/// launcher may set `PD_RELAY`; the app can also push it through
+/// `pd_set_relay`. Empty keeps internet assistance off, exactly like before.
+static RELAY: Mutex<Option<String>> = Mutex::new(None);
+
+pub fn set_relay(addr: &str) {
+    if let Ok(mut guard) = RELAY.lock() {
+        *guard = relay_input(addr);
+    }
+}
+
+/// A URL would silently connect somewhere unexpected; the relay client also
+/// rejects it, but fail closed here too.
+fn relay_input(addr: &str) -> Option<String> {
+    let addr = addr.trim();
+    let valid = !addr.is_empty() && !addr.contains("://") && !addr.contains('/');
+    valid.then(|| addr.to_string())
+}
+
+pub fn relay_address() -> Option<String> {
+    // An explicit app setting wins over the launcher environment, so a build
+    // configured for one relay is not silently redirected by a stray variable.
+    if let Some(addr) = RELAY.lock().ok().and_then(|guard| guard.clone()) {
+        return Some(addr);
+    }
+    if let Ok(addr) = std::env::var("PD_RELAY") {
+        let addr = addr.trim();
+        if !addr.is_empty() {
+            return Some(addr.to_string());
+        }
+    }
+    planetdesk_core::relay::configured_address()
+}
+
+/// How long a session that was streaming keeps retrying after the link drops.
+const RECONNECT_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
+
+/// SHA-256 of the host's self-signed LAN certificate, taken from the device
+/// record the account relay published. A direct dial is only attempted with a
+/// pin: without one there is nothing to authenticate the peer against, so the
+/// session goes through the relay instead of trusting any certificate.
+static LAN_PIN: Mutex<Option<String>> = Mutex::new(None);
+
+/// Sets the certificate pin for the next direct dial.
+pub fn set_lan_pin(hash: &str) {
+    let parsed = planetdesk_core::quic::parse_hash(hash)
+        .map(|digest| planetdesk_core::quic::hash_hex(&digest));
+    if let Ok(mut guard) = LAN_PIN.lock() {
+        *guard = parsed;
+    }
+}
+
+/// The pin to use for a direct dial, if the account learned one.
+pub fn lan_pin() -> Option<String> {
+    LAN_PIN.lock().ok().and_then(|guard| guard.clone())
+}
+
+/// Clamps a normalized screen coordinate to 0..1, or rejects it.
+///
+/// Coordinates arrive from a touchscreen, but a NaN or infinite value cannot be
+/// mapped to a pixel at all: the host would move the cursor to an arbitrary
+/// place. Dropping the event is better than sending nonsense.
+fn normalized(value: f32) -> Option<f32> {
+    value.is_finite().then(|| value.clamp(0.0, 1.0))
+}
+
+/// Errors a new attempt cannot fix: credentials, ownership, a newer session.
+fn is_retryable(text: &str) -> bool {
+    let t = text.to_ascii_lowercase();
+    !["password required", "account", "replaced", "unauthorized", "forbidden", "refused this"]
+        .iter()
+        .any(|k| t.contains(k))
+}
+
+/// Turns an internal error into text safe to show to the user. Internal
+/// details (relay host names, IPs, ports, library messages) never leave the
+/// process: they only go to the local log. The few marker phrases the app
+/// reacts to ("password required", "account", "replaced") are kept.
+pub fn public_error(text: &str) -> String {
+    let t = text.to_ascii_lowercase();
+    let msg = if t.contains("password required") {
+        "password required"
+    } else if t.contains("replaced") {
+        "Another device took over this session (replaced)."
+    } else if t.contains("token rejected") || t.contains("expired") {
+        // The app fetches a fresh sign-in token and reconnects on this marker.
+        "session expired"
+    } else if t.contains("account") {
+        "This PC is linked to another account. Sign in with the same account as the PC."
+    } else if t.contains("capture failed") || t.contains("no frame arrived") {
+        "The PC answered but could not share its screen. Unlock or sign in on the PC, then try again."
+    } else if t.contains("decode") {
+        "The video could not be decoded on this device."
+    } else {
+        "Could not reach the PC. Check that it is on and connected to the internet, then try again."
+    };
+    msg.to_string()
+}
+
+/// A decoded frame, downscaled for cheap transfer into the Flutter engine.
+#[derive(Clone)]
+pub struct Frame {
+    pub width: u32,
+    pub height: u32,
+    pub rgba: Vec<u8>,
+    pub seq: u64,
+}
+
+#[derive(Default)]
+pub struct Shared {
+    /// Newest picture, published as an `Arc` so `pd_poll_frame` can take a
+    /// handle from the lock and copy the pixels after releasing it. The copy
+    /// is a few megabytes; holding the shared lock for it stalled the decode
+    /// thread on every poll.
+    pub frame: Option<Arc<Frame>>,
+    pub stats: SessionStats,
+    pub error: Option<String>,
+    pub connected: bool,
+    /// The host closed this session because another controller took over.
+    pub replaced: bool,
+    /// The host is installing an update and will close this session.
+    pub updating: bool,
+    /// Version the host reported in its Capabilities. Empty for old hosts.
+    pub host_version: String,
+    /// The host install carries `{app}\setup\PlanetDesk-Setup.exe`.
+    pub can_self_update: bool,
+    /// Newest update offer from the host, if any.
+    pub update_offer: Option<UpdateOffer>,
+    /// Problem from the upload/download side of an update, shown in the view.
+    pub update_error: Option<String>,
+    /// Active video decoder ("openh264" or the MediaCodec component name).
+    pub decoder: String,
+    /// True when frames render straight into the platform Surface.
+    pub hw_decode: bool,
+    /// Decoded picture size on the hardware path.
+    pub video_w: u32,
+    pub video_h: u32,
+    /// Newest chunk of host system audio, interleaved i16.
+    pub audio: Option<Vec<i16>>,
+    pub audio_rate: u32,
+    pub audio_channels: u16,
+    pub audio_chunks: u64,
+    pub audio_rms: f32,
+    /// Newest directory listing from the host.
+    pub file_list: Option<FileListing>,
+    /// Newest downloaded chunk, consumed by the caller.
+    pub file_chunk: Option<FileChunk>,
+    /// Result of the newest upload chunk.
+    pub file_written: Option<FileWritten>,
+    /// Bytes received/sent and chunk counters for the file browser.
+    pub file_rx: u64,
+    pub file_tx: u64,
+    pub file_lists: u64,
+    pub file_chunks: u64,
+    pub file_writes: u64,
+    /// Remote terminal tabs keyed by the id the controller chose.
+    pub terminals: BTreeMap<u32, TerminalTab>,
+}
+
+/// A directory listing returned by the host.
+#[derive(Clone, Default)]
+pub struct FileListing {
+    pub path: String,
+    pub entries: Vec<FileEntry>,
+    pub error: String,
+}
+
+/// One entry of a host directory.
+#[derive(Clone, Default, Debug)]
+pub struct FileEntry {
+    pub name: String,
+    pub path: String,
+    pub is_dir: bool,
+    pub size: u64,
+    pub mtime: u64,
+}
+
+/// A slice of a host file.
+#[derive(Clone, Default)]
+pub struct FileChunk {
+    pub path: String,
+    pub offset: u64,
+    pub total: u64,
+    pub data: Vec<u8>,
+    pub eof: bool,
+    pub error: String,
+}
+
+/// Host confirmation of an uploaded slice.
+#[derive(Clone, Default)]
+pub struct FileWritten {
+    pub path: String,
+    pub offset: u64,
+    pub written: u64,
+    pub error: String,
+}
+
+/// One remote terminal as seen by the controller. Output is drained by
+/// `pd_terminal_poll`, so it is kept per tab until the UI has read it.
+#[derive(Clone, Default)]
+pub struct TerminalTab {
+    pub open: bool,
+    pub closed: bool,
+    pub exit_code: i32,
+    pub error: String,
+    pub output: Vec<u8>,
+}
+
+pub type SharedHandle = Arc<Mutex<Shared>>;
+
+/// Locks the client's shared state, recovering from a poisoned mutex.
+///
+/// Every FFI entry point uses this. A panic on another thread that happened to
+/// hold this lock must not turn the next `pd_poll_frame` or `pd_status` call
+/// into a panic that unwinds out of an `extern "C"` function (which aborts the
+/// whole app). The state is plain data, so a recovered guard is far better than
+/// taking the process down.
+pub(crate) fn lock_shared(shared: &SharedHandle) -> std::sync::MutexGuard<'_, Shared> {
+    shared.lock().unwrap_or_else(|poisoned| {
+        tracing::warn!("client state mutex was poisoned; recovering");
+        poisoned.into_inner()
+    })
+}
+
+/// What the host offers for updating this PC.
+#[derive(Clone, Default, Debug)]
+pub struct UpdateOffer {
+    pub version: String,
+    pub path: String,
+    pub sha256: Vec<u8>,
+    pub size: u64,
+}
+
+pub struct Client {
+    pub shared: SharedHandle,
+    stop: Arc<std::sync::atomic::AtomicBool>,
+    join: Option<std::thread::JoinHandle<()>>,
+    /// Outbound control/input frames, drained by the session writer task.
+    out: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    seq: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Client {
+    pub fn start(addr: String) -> Self {
+        Self::start_with_remote(addr, None)
+    }
+
+    /// Connects directly when the LAN address answers, otherwise through the
+    /// relay-signaled WebRTC session described by `remote`.
+    pub fn start_with_remote(addr: String, remote: Option<remote::Credentials>) -> Self {
+        let shared: SharedHandle = Arc::new(Mutex::new(Shared::default()));
+        {
+            let mut s = crate::lock_shared(&shared);
+            s.stats.req_fps = 60;
+            s.stats.req_kbps = 8_100;
+            s.stats.req_codec = "h264".into();
+        }
+        let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
+        let (out, out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
+        let out_for_run = out.clone();
+        let join = {
+            let shared = shared.clone();
+            let stop = stop.clone();
+            std::thread::Builder::new()
+                .name("pd-client".into())
+                .spawn(move || {
+                    let rt = match tokio::runtime::Builder::new_current_thread()
+                        .enable_all()
+                        .build()
+                    {
+                        Ok(rt) => rt,
+                        Err(e) => {
+                            crate::lock_shared(&shared).error = Some(e.to_string());
+                            return;
+                        }
+                    };
+                    // Keep the session alive across network changes (Wi-Fi to
+                    // mobile data, router swap...): a dropped link is retried
+                    // with backoff instead of ending the session for good.
+                    // Only errors a retry cannot fix stop the loop.
+                    let out_rx: connect::SharedOutbox =
+                        Arc::new(tokio::sync::Mutex::new(out_rx));
+                    let mut lost_since: Option<std::time::Instant> = None;
+                    let mut attempt = 0u32;
+                    loop {
+                        let result = rt.block_on(connect::run(
+                            addr.clone(),
+                            remote.clone(),
+                            shared.clone(),
+                            stop.clone(),
+                            out_for_run.clone(),
+                            out_rx.clone(),
+                        ));
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                        let was_up = crate::lock_shared(&shared).stats.frames > 0;
+                        let text = match result {
+                            Ok(()) => break,
+                            Err(e) => format!("{e:#}"),
+                        };
+                        // Full detail stays in the local log only.
+                        tracing::warn!(error = %text, "session link ended");
+                        let mut s = crate::lock_shared(&shared);
+                        s.connected = false;
+                        // QUIC carries the host's close reason (409 "replaced").
+                        if text.contains("replaced") {
+                            s.replaced = true;
+                        }
+                        if was_up {
+                            lost_since.get_or_insert_with(std::time::Instant::now);
+                        }
+                        let give_up = match lost_since {
+                            // Never streamed: the first failure is real
+                            // (wrong PC, offline, refused), report it.
+                            None => true,
+                            Some(since) => since.elapsed() > RECONNECT_WINDOW,
+                        };
+                        if give_up || !is_retryable(&text) || s.replaced || s.updating {
+                            s.error = Some(text);
+                            break;
+                        }
+                        // Not an error yet: the UI keeps showing "connecting".
+                        s.error = None;
+                        drop(s);
+                        attempt += 1;
+                        let wait = std::time::Duration::from_millis(
+                            (500u64 << attempt.min(3)).min(4_000),
+                        );
+                        std::thread::sleep(wait);
+                        if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                            break;
+                        }
+                    }
+                })
+                .ok()
+        };
+        Self {
+            shared,
+            stop,
+            join,
+            out,
+            seq: Arc::new(std::sync::atomic::AtomicU64::new(1000)),
+        }
+    }
+
+    /// Switches the streamed monitor, keeping fps/bitrate.
+    pub fn select_display(&self, index: u32) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        let (fps, kbps, codec) = {
+            let mut s = crate::lock_shared(&self.shared);
+            s.stats.display_index = index;
+            if s.stats.req_fps == 0 {
+                s.stats.req_fps = 60;
+            }
+            if s.stats.req_kbps == 0 {
+                s.stats.req_kbps = 8_100;
+            }
+            if s.stats.req_codec.is_empty() {
+                s.stats.req_codec = "h264".into();
+            }
+            (s.stats.req_fps, s.stats.req_kbps, s.stats.req_codec.clone())
+        };
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::CaptureSelect(
+                v1::CaptureSelect {
+                    display_index: index,
+                    width: 0,
+                    height: 0,
+                    fps,
+                    bitrate_kbps: kbps,
+                    codec,
+                    chroma: 0,
+                    hdr: false,
+                    window_id: 0,
+                    local_cursor: crate::local_cursor(),
+                },
+            )),
+        })
+    }
+
+    /// Asks the host to create (or remove) a virtual monitor at the given mode.
+    ///
+    /// The host streams that monitor and removes it when the session ends, so
+    /// the controller can match its own screen even when the host is headless.
+    pub fn set_virtual_display(
+        &self,
+        enabled: bool,
+        width: u32,
+        height: u32,
+        refresh_hz: u32,
+    ) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::VirtualDisplay(
+                v1::VirtualDisplay {
+                    enabled,
+                    width,
+                    height,
+                    refresh_hz,
+                },
+            )),
+        })
+    }
+
+    /// Pushes local clipboard text to the host.
+    pub fn set_clipboard(&self, text: String) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        {
+            let mut s = crate::lock_shared(&self.shared);
+            s.stats.clipboard = Some(text.clone());
+            s.stats.clipboard_image = None;
+            s.stats.clipboard_files.clear();
+        }
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::ClipboardSet(
+                v1::ClipboardSet { text, paste: false },
+            )),
+        })
+    }
+
+    /// Pushes a PNG image to the host clipboard.
+    pub fn set_clipboard_image(&self, png: Vec<u8>) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        {
+            let mut s = crate::lock_shared(&self.shared);
+            s.stats.clipboard_image = Some(png.clone());
+            s.stats.clipboard = None;
+            s.stats.clipboard_files.clear();
+        }
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::ClipboardImage(
+                v1::ClipboardImage { png, revision: 0 },
+            )),
+        })
+    }
+
+    /// Puts already-uploaded host paths on the host clipboard as a file list.
+    pub fn set_clipboard_files(&self, paths: Vec<String>) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        let files: Vec<v1::FileEntry> = paths
+            .into_iter()
+            .map(|path| {
+                let name = path
+                    .rsplit(['\\', '/'])
+                    .next()
+                    .unwrap_or(path.as_str())
+                    .to_string();
+                v1::FileEntry {
+                    name,
+                    path,
+                    is_dir: false,
+                    size: 0,
+                    mtime: 0,
+                }
+            })
+            .collect();
+        {
+            let mut s = crate::lock_shared(&self.shared);
+            s.stats.clipboard_files = files
+                .iter()
+                .map(|f| crate::FileEntry {
+                    name: f.name.clone(),
+                    path: f.path.clone(),
+                    is_dir: f.is_dir,
+                    size: f.size,
+                    mtime: f.mtime,
+                })
+                .collect();
+            s.stats.clipboard = None;
+            s.stats.clipboard_image = None;
+        }
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::ClipboardFiles(
+                v1::ClipboardFiles { files, revision: 0 },
+            )),
+        })
+    }
+
+    /// Lists a host directory (empty path lists the drives).
+    pub fn list_files(&self, path: String) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::FileList(
+                v1::FileList {
+                    path,
+                    entries: Vec::new(),
+                    error: String::new(),
+                },
+            )),
+        })
+    }
+
+    /// Pulls one chunk of a host file; the reply lands in `Shared::file_chunk`.
+    pub fn read_file(&self, path: String, offset: u64, length: u32) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::FileRequest(
+                v1::FileRequest {
+                    path,
+                    offset,
+                    length,
+                },
+            )),
+        })
+    }
+
+    /// Pushes one chunk of a local file to the host.
+    pub fn write_file(&self, path: String, offset: u64, data: Vec<u8>, truncate: bool) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        let sent = data.len() as u64;
+        if !self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::FileUpload(
+                v1::FileUpload {
+                    path,
+                    offset,
+                    data,
+                    truncate,
+                    written: 0,
+                    error: String::new(),
+                },
+            )),
+        }) {
+            return false;
+        }
+        crate::lock_shared(&self.shared).file_tx += sent;
+        true
+    }
+
+    /// Blanks (or restores) the physical screen on the host.
+    pub fn set_privacy_screen(&self, enabled: bool) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::PrivacyScreenSet(
+                v1::PrivacyScreenSet {
+                    enabled,
+                    message: String::new(),
+                },
+            )),
+        })
+    }
+
+    /// Stops (or resumes) drawing the PC pointer into the video. The phone's
+    /// on-screen mouse draws its own arrow with no latency, so a second,
+    /// lagging pointer in the picture only gets in the way.
+    pub fn set_cursor_hidden(&self, hidden: bool) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::CursorOverlay(v1::CursorOverlay { hidden })),
+        })
+    }
+
+    /// Arms, changes or cancels the host's power timer. `minutes == 0` cancels;
+    /// `action` is 0 shutdown, 1 restart, 2 sleep. The timer runs on the host,
+    /// so it survives this controller disconnecting.
+    pub fn set_shutdown_schedule(&self, minutes: u32, action: u32) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::ShutdownSchedule(v1::ShutdownSchedule {
+                minutes,
+                action,
+            })),
+        })
+    }
+
+    /// Turns the host annotation overlay on or off.
+    pub fn set_draw_enabled(&self, enabled: bool) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::DrawToggle(
+                planetdesk_protocol::draw::toggle(enabled),
+            )),
+        })
+    }
+
+    /// Sends one point of an annotation stroke. `phase` is 1 start, 2 move,
+    /// 3 end; `x`/`y` are normalized 0..1 of the host monitor.
+    pub fn draw_stroke(&self, id: u32, phase: u32, x: f32, y: f32) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        let (Some(x), Some(y)) = (normalized(x), normalized(y)) else {
+            return false;
+        };
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::DrawStroke(
+                planetdesk_protocol::draw::stroke(id, phase, x, y),
+            )),
+        })
+    }
+
+    /// Clears every annotation on the host.
+    pub fn clear_draw(&self) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::DrawClear(
+                planetdesk_protocol::draw::clear(),
+            )),
+        })
+    }
+
+    /// Sends one physical gamepad snapshot. `buttons` uses the XInput bitmask
+    /// defined by the protocol; triggers are 0..255 and sticks -32768..32767.
+    #[allow(clippy::too_many_arguments)]
+    pub fn gamepad(
+        &self,
+        index: u32,
+        buttons: u32,
+        left_trigger: u32,
+        right_trigger: u32,
+        thumb_lx: i32,
+        thumb_ly: i32,
+        thumb_rx: i32,
+        thumb_ry: i32,
+    ) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::InputGamepad(v1::InputGamepad {
+                index,
+                buttons,
+                thumb_lx,
+                thumb_ly,
+                thumb_rx,
+                thumb_ry,
+                left_trigger,
+                right_trigger,
+                ..Default::default()
+            })),
+        })
+    }
+
+    /// Moves the remote pointer. `x` and `y` are normalized to the streamed
+    /// surface, and `buttons` uses the protocol bitmask: 1 left, 2 right, 4 middle.
+    pub fn pointer(&self, x: f32, y: f32, buttons: u32) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        let (Some(x), Some(y)) = (normalized(x), normalized(y)) else {
+            return false;
+        };
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::InputPointer(v1::InputPointer {
+                x,
+                y,
+                buttons,
+                absolute: true,
+                modifiers: 0,
+                relative: false,
+                move_dx: 0,
+                move_dy: 0,
+            })),
+        })
+    }
+
+    /// Moves the remote pointer by a raw mouse delta, for games that read
+    /// relative motion (mouse look). Buttons use the same bitmask as `pointer`.
+    pub fn pointer_relative(&self, dx: i32, dy: i32, buttons: u32) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::InputPointer(v1::InputPointer {
+                x: 0.0,
+                y: 0.0,
+                buttons,
+                absolute: false,
+                modifiers: 0,
+                relative: true,
+                move_dx: dx,
+                move_dy: dy,
+            })),
+        })
+    }
+
+    /// Sends one keyboard transition by PC set-1 scancode.
+    pub fn key(&self, scancode: u32, down: bool) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::InputKey(v1::InputKey {
+                scancode,
+                down,
+                modifiers: 0,
+                text: String::new(),
+            })),
+        })
+    }
+
+    /// Sends a wheel delta. One notch is 120 units, positive scrolling up.
+    pub fn scroll(&self, dx: i32, dy: i32) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::InputScroll(v1::InputScroll { dx, dy })),
+        })
+    }
+
+    /// Turns host system-audio streaming on or off.
+    pub fn set_audio(&self, enabled: bool) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::AudioControl(
+                v1::AudioControl { enabled },
+            )),
+        })
+    }
+
+    /// Changes the host encoder's frame rate and bitrate without restarting
+    /// the stream. The next `CaptureState` reports what the host accepted.
+    pub fn set_quality(&self, fps: u32, bitrate_kbps: u32) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        {
+            let mut s = crate::lock_shared(&self.shared);
+            s.stats.req_fps = fps;
+            s.stats.req_kbps = bitrate_kbps;
+        }
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::CaptureUpdate(
+                v1::CaptureUpdate {
+                    fps,
+                    bitrate_kbps,
+                    codec: String::new(),
+                    request_keyframe: false,
+                },
+            )),
+        })
+    }
+
+    /// Switches the host video codec and forces a fresh keyframe.
+    pub fn set_codec(&self, codec: &str) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        let codec = codec.trim().to_ascii_lowercase();
+        if codec != "h264" && codec != "hevc" {
+            return false;
+        }
+        crate::lock_shared(&self.shared).stats.req_codec = codec.clone();
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::CaptureUpdate(
+                v1::CaptureUpdate {
+                    fps: 0,
+                    bitrate_kbps: 0,
+                    codec,
+                    request_keyframe: true,
+                },
+            )),
+        })
+    }
+
+    /// Asks the host to perform a system action such as lock, sleep or
+    /// show-desktop. `kind` mirrors `planetdesk.v1.SystemAction.Kind`.
+    pub fn system(&self, kind: i32) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(planetdesk_protocol::v1::envelope::Body::SystemAction(
+                v1::SystemAction { kind },
+            )),
+        })
+    }
+
+    /// Opens a remote shell on the host. `shell` is `cmd` or `powershell`.
+    pub fn terminal_open(&self, id: u32, cols: u32, rows: u32, shell: String) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        crate::lock_shared(&self.shared).terminals.insert(
+            id,
+            TerminalTab {
+                open: true,
+                ..Default::default()
+            },
+        );
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::TerminalOpen(v1::TerminalOpen {
+                id,
+                cols,
+                rows,
+                shell,
+            })),
+        })
+    }
+
+    /// Types bytes into a remote shell. Newlines are ordinary input.
+    pub fn terminal_input(&self, id: u32, data: Vec<u8>) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::TerminalInput(v1::TerminalInput {
+                id,
+                data,
+            })),
+        })
+    }
+
+    /// Resizes the pseudoconsole for one tab.
+    pub fn terminal_resize(&self, id: u32, cols: u32, rows: u32) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::TerminalResize(v1::TerminalResize {
+                id,
+                cols,
+                rows,
+            })),
+        })
+    }
+
+    /// Closes one remote shell. The host reports the exit in `TerminalClose`.
+    pub fn terminal_close(&self, id: u32) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::TerminalClose(v1::TerminalClose {
+                id,
+                exit_code: 0,
+                error: String::new(),
+            })),
+        })
+    }
+
+    /// Queues a control message. Returns false once the session is gone.
+    pub fn send(&self, mut env: planetdesk_protocol::Envelope) -> bool {
+        use std::sync::atomic::Ordering;
+        if env.seq == 0 {
+            env.seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        }
+        match planetdesk_core::encode_envelope(&env) {
+            Ok(bytes) => self.out.send(bytes.to_vec()).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    pub fn shared(&self) -> SharedHandle {
+        self.shared.clone()
+    }
+
+    /// A cloneable sender for the session thread: used by background update
+    /// work that must not borrow the view.
+    pub fn control(&self) -> ControlHandle {
+        ControlHandle {
+            shared: self.shared.clone(),
+            out: self.out.clone(),
+            seq: self.seq.clone(),
+        }
+    }
+}
+
+impl Drop for Client {
+    fn drop(&mut self) {
+        self.stop.store(true, std::sync::atomic::Ordering::Relaxed);
+        if let Some(j) = self.join.take() {
+            let _ = j.join();
+        }
+    }
+}
+
+/// A cloneable handle onto an open session. Sending never blocks; the
+/// session's writer task drains the queue.
+#[derive(Clone)]
+pub struct ControlHandle {
+    shared: SharedHandle,
+    out: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    seq: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl ControlHandle {
+    pub fn shared(&self) -> SharedHandle {
+        self.shared.clone()
+    }
+
+    /// Queues a control message. Returns false once the session is gone.
+    pub fn send(&self, mut env: planetdesk_protocol::Envelope) -> bool {
+        use std::sync::atomic::Ordering;
+        if env.seq == 0 {
+            env.seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        }
+        match planetdesk_core::encode_envelope(&env) {
+            Ok(bytes) => self.out.send(bytes.to_vec()).is_ok(),
+            Err(_) => false,
+        }
+    }
+
+    /// Pushes one chunk of a local file to the host.
+    pub fn write_file(&self, path: String, offset: u64, data: Vec<u8>, truncate: bool) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::FileUpload(v1::FileUpload {
+                path,
+                offset,
+                data,
+                truncate,
+                written: 0,
+                error: String::new(),
+            })),
+        })
+    }
+
+    /// Asks the host to install the uploaded setup.
+    pub fn apply_update(&self, path: String, version: String, sha256: Vec<u8>) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::UpdateApply(v1::UpdateApply {
+                path,
+                version,
+                sha256,
+            })),
+        })
+    }
+
+    pub fn downloader(&self) -> Downloader {
+        Downloader {
+            shared: self.shared.clone(),
+            out: self.out.clone(),
+            seq: self.seq.clone(),
+        }
+    }
+}
+
+/// Pulls a host file chunk by chunk through the existing FileRequest path.
+///
+/// It watches `Shared::file_chunk`, so the file browser must not run a second
+/// download at the same time; the update flow is the only user of this.
+#[derive(Clone)]
+pub struct Downloader {
+    shared: SharedHandle,
+    out: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+    seq: Arc<std::sync::atomic::AtomicU64>,
+}
+
+impl Downloader {
+    /// Downloads `path` into `sink`, returning the number of bytes received.
+    /// Chunks are requested one at a time, like the file browser does.
+    pub fn fetch(
+        &self,
+        path: &str,
+        max_bytes: u64,
+        mut sink: impl FnMut(&[u8]) -> anyhow::Result<()>,
+    ) -> anyhow::Result<u64> {
+        use anyhow::{bail, Context};
+        use std::sync::atomic::Ordering;
+        let mut offset = 0u64;
+        loop {
+            {
+                let s = crate::lock_shared(&self.shared);
+                if s.updating || s.replaced || !s.connected {
+                    bail!("session closed before the download finished");
+                }
+            }
+            self.send(planetdesk_protocol::Envelope {
+                seq: self.seq.fetch_add(1, Ordering::Relaxed),
+                body: Some(planetdesk_protocol::v1::envelope::Body::FileRequest(
+                    planetdesk_protocol::v1::FileRequest {
+                        path: path.to_string(),
+                        offset,
+                        length: 256 * 1024,
+                    },
+                )),
+            });
+            let chunk = self.wait_chunk(path, offset)?;
+            if !chunk.error.is_empty() {
+                bail!("host refused the download: {}", chunk.error);
+            }
+            if chunk.data.is_empty() {
+                bail!("host sent an empty chunk at offset {offset}");
+            }
+            sink(&chunk.data).context("cannot write the downloaded file")?;
+            offset += chunk.data.len() as u64;
+            if offset > max_bytes && max_bytes != 0 {
+                bail!("download exceeded the size the host advertised");
+            }
+            if chunk.eof {
+                return Ok(offset);
+            }
+        }
+    }
+
+    fn wait_chunk(
+        &self,
+        path: &str,
+        offset: u64,
+    ) -> anyhow::Result<crate::FileChunk> {
+        let started = std::time::Instant::now();
+        loop {
+            {
+                let mut s = crate::lock_shared(&self.shared);
+                if let Some(chunk) = s.file_chunk.take() {
+                    if chunk.path == path && chunk.offset == offset {
+                        return Ok(chunk);
+                    }
+                    // A chunk for another request (file browser) is not ours;
+                    // put it back so the UI still sees it.
+                    s.file_chunk = Some(chunk);
+                }
+            }
+            if started.elapsed() > std::time::Duration::from_secs(30) {
+                anyhow::bail!("the host did not answer the download request");
+            }
+            std::thread::sleep(std::time::Duration::from_millis(20));
+        }
+    }
+
+    fn send(&self, mut env: planetdesk_protocol::Envelope) -> bool {
+        use std::sync::atomic::Ordering;
+        if env.seq == 0 {
+            env.seq = self.seq.fetch_add(1, Ordering::Relaxed);
+        }
+        match planetdesk_core::encode_envelope(&env) {
+            Ok(bytes) => self.out.send(bytes.to_vec()).is_ok(),
+            Err(_) => false,
+        }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn relay_input_rejects_urls_and_blank_values() {
+        assert_eq!(
+            relay_input(" relay.example.com:47821 "),
+            Some("relay.example.com:47821".into())
+        );
+        assert_eq!(relay_input(""), None);
+        assert_eq!(relay_input("https://relay.example.com"), None);
+        assert_eq!(relay_input("relay.example.com/path"), None);
+    }
+
+    #[test]
+    fn coordinates_must_be_finite_and_are_clamped() {
+        assert_eq!(normalized(0.25), Some(0.25));
+        assert_eq!(normalized(-3.0), Some(0.0));
+        assert_eq!(normalized(4.0), Some(1.0));
+        assert_eq!(normalized(f32::NAN), None);
+        assert_eq!(normalized(f32::INFINITY), None);
+        assert_eq!(normalized(f32::NEG_INFINITY), None);
+    }
+
+    #[test]
+    fn a_poisoned_shared_mutex_is_recovered_instead_of_aborting() {
+        let shared: SharedHandle = Arc::new(Mutex::new(Shared::default()));
+        let on_thread = shared.clone();
+        let _ = std::thread::spawn(move || {
+            let _guard = on_thread.lock().unwrap();
+            panic!("a decode worker panicked while holding the lock");
+        })
+        .join();
+        // The mutex is now poisoned, which used to turn every FFI call into a
+        // panic that unwinds out of `extern "C"` and aborts the app.
+        assert!(shared.lock().is_err());
+        let guard = lock_shared(&shared);
+        assert!(!guard.connected);
+    }
+}
+
+#[cfg(test)]
+mod error_text_tests {
+    use super::*;
+    #[test]
+    fn public_error_never_leaks_internals() {
+        let raw = "relay error: connect ns3131722.ip-51-75-128.eu:47821 timed out";
+        let shown = public_error(raw);
+        assert!(!shown.contains("47821") && !shown.contains("ns3131722"));
+        assert!(public_error("host: password required").contains("password required"));
+        assert!(public_error("PC owned by another account").contains("account"));
+        let expired = public_error(
+            "the relay refused this account token: authentication failed: token rejected: ExpiredSignature",
+        );
+        assert_eq!(expired, "session expired");
+    }
+    #[test]
+    fn network_drops_are_retried_but_refusals_are_not() {
+        assert!(is_retryable("link lost"));
+        assert!(is_retryable("timed out"));
+        assert!(!is_retryable("password required"));
+        assert!(!is_retryable("closed: replaced"));
+    }
+
+    #[test]
+    fn only_a_complete_fingerprint_becomes_a_lan_pin() {
+        let digest = planetdesk_core::quic::hash_hex(&[0xab; 32]);
+        set_lan_pin(&digest);
+        assert_eq!(lan_pin().as_deref(), Some(digest.as_str()));
+        // Loose punctuation is accepted, but a partial or bogus value clears
+        // the pin instead of downgrading the direct path.
+        let spaced = digest
+            .as_bytes()
+            .chunks(2)
+            .map(|pair| std::str::from_utf8(pair).unwrap())
+            .collect::<Vec<_>>()
+            .join(":");
+        set_lan_pin(&spaced);
+        assert_eq!(lan_pin().as_deref(), Some(digest.as_str()));
+        set_lan_pin(&digest[..digest.len() - 2]);
+        assert!(lan_pin().is_none());
+        set_lan_pin("not-a-hash");
+        assert!(lan_pin().is_none());
+        set_lan_pin("");
+        assert!(lan_pin().is_none());
+    }
+}

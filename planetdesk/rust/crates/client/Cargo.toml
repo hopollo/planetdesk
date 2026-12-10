@@ -1,0 +1,46 @@
+[package]
+name = "planetdesk-client"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[lib]
+name = "planetdesk_client"
+crate-type = ["cdylib", "rlib"]
+
+[[bin]]
+name = "pd-client-test"
+path = "src/bin/test_client.rs"
+
+[dependencies]
+planetdesk-core.workspace = true
+planetdesk-protocol.workspace = true
+prost.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+bytes.workspace = true
+quinn.workspace = true
+async-trait = "0.1"
+openh264 = "0.9.10"
+opus = "0.4"
+webrtc = { version = "0.21", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
+
+[target.'cfg(windows)'.dependencies]
+windows = { workspace = true, features = [
+  "Win32_Foundation",
+  "Win32_Media_MediaFoundation",
+  "Win32_System_Com",
+  "Win32_System_Variant",
+  "Win32_Graphics_Direct3D11",
+  "Win32_Graphics_Direct3D",
+  "Win32_Graphics_Dxgi",
+  "Win32_Graphics_Dxgi_Common",
+] }
+
+[[bin]]
+name = "pd-frame-grab"
+path = "src/bin/frame_grab.rs"

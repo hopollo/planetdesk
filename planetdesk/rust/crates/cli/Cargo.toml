@@ -1,0 +1,20 @@
+[package]
+name = "planetdesk-cli"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "planetdesk-cli"
+path = "src/main.rs"
+
+[dependencies]
+planetdesk-core.workspace = true
+planetdesk-protocol.workspace = true
+prost.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+bytes.workspace = true
+openh264 = "0.9.10"

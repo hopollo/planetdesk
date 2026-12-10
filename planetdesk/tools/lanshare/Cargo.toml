@@ -1,0 +1,8 @@
+[package]
+name = "lanshare"
+version = "0.1.0"
+edition = "2021"
+[[bin]]
+name = "lanshare"
+path = "lanshare.rs"
+[workspace]

@@ -1,0 +1,40 @@
+[package]
+name = "planetdesk-relay"
+version.workspace = true
+edition.workspace = true
+license.workspace = true
+
+[[bin]]
+name = "planetdesk-relay"
+path = "src/main.rs"
+
+[dependencies]
+planetdesk-core.workspace = true
+tokio.workspace = true
+anyhow.workspace = true
+tracing.workspace = true
+tracing-subscriber.workspace = true
+serde.workspace = true
+serde_json.workspace = true
+rand.workspace = true
+bytes.workspace = true
+x509-parser = "0.16"
+base64 = "0.22"
+# Browser transport: a TLS WebSocket that tunnels the same session bytes the PC
+# app carries over a WebRTC data channel.
+tokio-tungstenite = { version = "0.24", default-features = false, features = ["handshake"] }
+tokio-rustls = "0.26"
+rustls.workspace = true
+rustls-pemfile = "2"
+futures-util = "0.3"
+webrtc = { version = "0.21", default-features = false, features = ["runtime-tokio", "crypto-ring"] }
+async-trait = "0.1"
+# RS256 verification only. The default ring backend builds on GNU mingw and
+# Linux; no native TLS or OpenSSL is involved.
+jsonwebtoken = "9"
+# Small blocking HTTP client for Google's token-signing keys, fetched at most
+# once per cache lifetime on the blocking pool.
+ureq = { version = "2", default-features = false, features = ["tls"] }
+
+[dev-dependencies]
+rcgen.workspace = true

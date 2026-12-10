@@ -1,0 +1,416 @@
+syntax = "proto3";
+
+package planetdesk.v1;
+
+// All control messages travel in an Envelope on the reliable control stream.
+// Input/video/audio use the same message bodies but are sent as QUIC datagrams
+// with a compact 1-byte type prefix instead of the full envelope.
+
+message Envelope {
+  uint64 seq = 1;
+  oneof body {
+    Hello hello = 10;
+    Capabilities capabilities = 11;
+    Ping ping = 12;
+    Pong pong = 13;
+
+    CaptureDescribe capture_describe = 20;
+    CaptureSelect capture_select = 21;
+    CaptureUpdate capture_update = 22;
+    CaptureState capture_state = 23;
+
+    InputTouch input_touch = 30;
+    InputPointer input_pointer = 31;
+    InputKey input_key = 32;
+    InputScroll input_scroll = 33;
+    InputGamepad input_gamepad = 34;
+
+    ClipboardSet clipboard_set = 40;
+    ClipboardNotify clipboard_notify = 41;
+    ClipboardImage clipboard_image = 42;
+    ClipboardFiles clipboard_files = 43;
+
+    FileList file_list = 50;
+    FileStat file_stat = 51;
+    FileRequest file_request = 52;
+    FileChunk file_chunk = 53;
+    FileUpload file_upload = 54;
+
+    SystemAction system_action = 60;
+    SystemMetrics system_metrics = 61;
+    ProcessList process_list = 62;
+
+    PrivacyScreenSet privacy_screen_set = 70;
+
+    DrawStroke draw_stroke = 80;
+    DrawClear draw_clear = 81;
+    DrawToggle draw_toggle = 82;
+
+    QosReport qos_report = 90;
+    ErrorReport error_report = 91;
+
+    AudioControl audio_control = 100;
+    VirtualDisplay virtual_display = 101;
+
+    TerminalOpen terminal_open = 110;
+    TerminalInput terminal_input = 111;
+    TerminalOutput terminal_output = 112;
+    TerminalResize terminal_resize = 113;
+    TerminalClose terminal_close = 114;
+
+    // Power timer: the controller asks the host to run a power action later.
+    ShutdownSchedule shutdown_schedule = 120;
+    // Host report of the live timer, sent on connect and after every change.
+    ShutdownScheduleState shutdown_schedule_state = 121;
+
+    CursorOverlay cursor_overlay = 130;
+    // 122 is reserved for a future power-timer field.
+
+    // Peer-to-peer update: the controller asks the host to install an
+    // installer it uploaded, and the host advertises its own installer.
+    UpdateApply update_apply = 124;
+    UpdateOffer update_offer = 125;
+  }
+}
+
+// Controller -> host. `path` must point inside the host update folder; the
+// host verifies the SHA-256 and that `version` is newer than its own before it
+// launches the installer.
+message UpdateApply {
+  string path = 1;
+  string version = 2;
+  bytes sha256 = 3;
+}
+
+// Host -> controller. Gives the controller the path of the setup program this
+// install carries, so it can download it and update its own PC.
+message UpdateOffer {
+  string version = 1;
+  string path = 2;
+  bytes sha256 = 3;
+  uint64 size = 4;
+}
+
+// A delayed power action owned by the host, so it still fires after the
+// controller disconnects. `minutes == 0` cancels a pending timer.
+message ShutdownSchedule {
+  uint32 minutes = 1;
+  uint32 action = 2; // 0 shutdown, 1 restart, 2 sleep
+}
+
+message ShutdownScheduleState {
+  uint64 deadline_unix_s = 1; // 0 when no timer is pending
+  uint32 action = 2;          // 0 shutdown, 1 restart, 2 sleep
+  bool active = 3;
+}
+
+// ---- terminal ----
+//
+// A remote shell on the host, one ConPTY per id. Controllers may keep up to
+// five open at once; all of them are closed when the session ends.
+
+message TerminalOpen {
+  uint32 id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+  string shell = 4; // "cmd" or "powershell"
+}
+
+message TerminalInput { uint32 id = 1; bytes data = 2; }
+message TerminalOutput { uint32 id = 1; bytes data = 2; }
+message TerminalResize {
+  uint32 id = 1;
+  uint32 cols = 2;
+  uint32 rows = 3;
+}
+message TerminalClose {
+  uint32 id = 1;
+  int32 exit_code = 2;
+  string error = 3;
+}
+
+// Turns host system-audio streaming on or off for this session.
+message AudioControl {
+  bool enabled = 1;
+}
+
+// Asks the host to create a virtual monitor that matches the controller's own
+// panel. Disabling it removes the monitor again and puts the stream back on a
+// physical display. Width/height/refresh 0 mean "host decides".
+message VirtualDisplay {
+  bool enabled = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 refresh_hz = 4;
+}
+
+message Hello {
+  string client_name = 1;
+  string client_version = 2;
+  uint32 role = 3; // 0 controller, 1 controlled
+  string session_id = 4;
+  // Firebase ID token of the controller. The host only accepts a session
+  // from the account it is signed into.
+  string auth_token = 5;
+  // Optional connection password set at the host, checked after the account
+  // token. Wrong or missing when one is required closes with 401.
+  string access_password = 6;
+  // Attended assistance: the host advertises a nine-digit device ID and shows
+  // a one-time code while the person at that PC has opened an assistance
+  // window. A controller that presents both is let in without an account
+  // token; the code is single-use, expires, and is rate limited by the host.
+  // Both fields stay empty on the ordinary account path.
+  string assist_device_id = 7;
+  string assist_code = 8;
+}
+
+message Capabilities {
+  uint64 feature_bits = 1;
+  repeated string features = 2;
+  uint32 max_fps = 3;
+  uint32 max_width = 4;
+  uint32 max_height = 5;
+  repeated string codecs = 6;
+  // Build version of the sender. Empty from a build that predates updates.
+  string host_version = 7;
+  // True when this install carries `{app}\setup\PlanetDesk-Setup.exe` and can
+  // hand it to the peer.
+  bool can_self_update = 8;
+}
+
+message Ping { uint64 sent_us = 1; }
+message Pong {
+  uint64 sent_us = 1;
+  uint64 recv_us = 2;
+  // Host pointer position as a fraction of the streamed display.
+  float cursor_x = 3;
+  float cursor_y = 4;
+  // Toggled keyboard lock states, so the controller can show them without
+  // guessing from its own keyboard.
+  bool caps_lock = 5;
+  bool num_lock = 6;
+  bool scroll_lock = 7;
+}
+
+// ---- capture ----
+
+message CaptureDescribe {}
+
+message DisplayInfo {
+  uint32 index = 1;
+  string name = 2;
+  int32 x = 3;
+  int32 y = 4;
+  uint32 width = 5;
+  uint32 height = 6;
+  uint32 refresh_hz = 7;
+  bool primary = 8;
+  // Windows device name (`\\.\DISPLAYn`). Capturing by this instead of the
+  // enumeration index keeps the virtual output stable when displays come and go.
+  string device_name = 9;
+  bool virtual_display = 10;
+}
+
+message CaptureSelect {
+  uint32 display_index = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 fps = 4;
+  uint32 bitrate_kbps = 5;
+  string codec = 6;
+  uint32 chroma = 7;   // 0 420, 1 422, 2 444
+  bool hdr = 8;
+  uint32 window_id = 9; // when capturing a single window
+  bool local_cursor = 10; // controller draws its own pointer: keep it out of the video
+}
+
+message CaptureUpdate {
+  uint32 fps = 1;
+  uint32 bitrate_kbps = 2;
+  string codec = 3;
+  bool request_keyframe = 4;
+}
+
+message CaptureState {
+  bool active = 1;
+  uint32 width = 2;
+  uint32 height = 3;
+  uint32 fps = 4;
+  string codec = 5;
+  repeated DisplayInfo displays = 6;
+  uint32 display_index = 7;
+  bool virtual_display_active = 8;
+  bool virtual_display_supported = 9;
+  string virtual_display_error = 10;
+}
+
+// ---- input ----
+
+message TouchPoint {
+  uint32 id = 1;
+  float x = 2;      // normalized 0..1 of captured surface
+  float y = 3;
+  float pressure = 4;
+}
+
+message InputTouch {
+  uint32 action = 1; // 0 down, 1 move, 2 up, 3 cancel
+  repeated TouchPoint points = 2;
+  uint32 buttons = 3;
+  int32 wheel = 4;
+}
+
+message InputPointer {
+  float x = 1;
+  float y = 2;
+  uint32 buttons = 3; // bit0 left, bit1 right, bit2 middle
+  bool absolute = 4;
+  uint32 modifiers = 5;
+  // Game mouse: when true, x/y are ignored and move_dx/move_dy carry a
+  // relative mouse delta in mouse units. The host injects a plain MOVE, so
+  // pointer-lock games (FPS cameras) turn instead of snapping to a position.
+  bool relative = 6;
+  sint32 move_dx = 7;
+  sint32 move_dy = 8;
+}
+
+message InputKey {
+  uint32 scancode = 1;
+  bool down = 2;
+  uint32 modifiers = 3;
+  string text = 4; // for IME / unicode text entry
+}
+
+message InputScroll { int32 dx = 1; int32 dy = 2; }
+
+message InputGamepad {
+  uint32 index = 1;
+  uint32 buttons = 2;
+  // Legacy normalized axes. New senders use the integer fields below.
+  float left_x = 3 [deprecated = true];
+  float left_y = 4 [deprecated = true];
+  float right_x = 5 [deprecated = true];
+  float right_y = 6 [deprecated = true];
+  float lt = 7 [deprecated = true];
+  float rt = 8 [deprecated = true];
+  int32 thumb_lx = 9;        // -32768..32767, left stick X
+  int32 thumb_ly = 10;       // -32768..32767, left stick Y (up positive)
+  int32 thumb_rx = 11;       // -32768..32767, right stick X
+  int32 thumb_ry = 12;       // -32768..32767, right stick Y (up positive)
+  uint32 left_trigger = 13;  // 0..255
+  uint32 right_trigger = 14; // 0..255
+}
+
+// ---- clipboard ----
+
+message ClipboardSet { string text = 1; bool paste = 2; }
+message ClipboardNotify { string text = 1; uint64 revision = 2; }
+
+// Host -> controller: an image on the host clipboard as PNG. The controller
+// also sends this to put an image on the host clipboard.
+message ClipboardImage { bytes png = 1; uint64 revision = 2; }
+
+// Host -> controller: files copied on the host. The controller downloads them
+// through the regular FileRequest/FileChunk messages.
+// Controller -> host: put these uploaded host paths on the clipboard as files
+// (CF_HDROP). Upload the files with FileUpload first.
+message ClipboardFiles { repeated FileEntry files = 1; uint64 revision = 2; }
+
+// ---- files ----
+
+message FileEntry {
+  string name = 1;
+  string path = 2;
+  bool is_dir = 3;
+  uint64 size = 4;
+  uint64 mtime = 5;
+}
+
+message FileList { string path = 1; repeated FileEntry entries = 2; string error = 3; }
+message FileStat { bool exists = 1; FileEntry entry = 2; }
+
+// Pulls `length` bytes at `offset` of a host file; the host answers with one
+// FileChunk, so the controller walks the file one chunk per round trip.
+message FileRequest { string path = 1; uint64 offset = 2; uint32 length = 3; }
+message FileChunk {
+  string path = 1;
+  uint64 offset = 2;
+  uint64 total = 3;
+  bytes data = 4;
+  bool eof = 5;
+  string error = 6;
+}
+
+// Pushes bytes to the host. `truncate` creates/clears the file first.
+message FileUpload {
+  string path = 1;
+  uint64 offset = 2;
+  bytes data = 3;
+  bool truncate = 4;
+  uint64 written = 5;
+  string error = 6;
+}
+
+// ---- system ----
+
+message SystemAction {
+  enum Kind {
+    KIND_UNSPECIFIED = 0;
+    LOCK = 1;
+    UNLOCK = 2;
+    REBOOT = 3;
+    SHUTDOWN = 4;
+    SLEEP = 5;
+    MUTE = 6;
+    UNMUTE = 7;
+    TASK_MANAGER = 8;
+    SHOW_DESKTOP = 9;
+    SHOW_WINDOWS = 10;
+  }
+  Kind kind = 1;
+}
+
+message SystemMetrics {
+  float cpu_percent = 1;
+  uint64 mem_used_mb = 2;
+  uint64 mem_total_mb = 3;
+  uint32 gpu_percent = 4;
+  uint64 uptime_s = 5;
+}
+
+message ProcessInfo { uint32 pid = 1; string name = 2; float cpu = 3; uint64 mem_mb = 4; }
+message ProcessList { repeated ProcessInfo processes = 1; }
+
+// ---- privacy / draw ----
+
+message PrivacyScreenSet { bool enabled = 1; string message = 2; }
+
+// Controller draws its own pointer (on-screen mouse): the host stops blending
+// the real pointer into the video so there is no lagging duplicate.
+message CursorOverlay { bool hidden = 1; }
+
+// Turns the host annotation overlay on or off. Strokes are normalized 0..1 of
+// the streamed monitor, so the phone and the PC agree on where they land.
+message DrawToggle { bool enabled = 1; }
+
+message DrawStroke {
+  uint32 id = 1;
+  uint32 phase = 2; // 1 start, 2 move, 3 end
+  float x = 3;
+  float y = 4;
+}
+message DrawClear {}
+
+// ---- telemetry ----
+
+message QosReport {
+  uint32 rtt_ms = 1;
+  uint32 jitter_ms = 2;
+  uint32 loss_permille = 3;
+  uint32 send_bitrate_kbps = 4;
+  uint32 recv_bitrate_kbps = 5;
+  uint32 fps = 6;
+  uint32 decode_ms = 7;
+}
+
+message ErrorReport { uint32 code = 1; string message = 2; }

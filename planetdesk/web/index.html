@@ -1,0 +1,195 @@
+<!doctype html>
+<html lang="en">
+	<head>
+		<meta charset="utf-8" />
+		<meta name="viewport" content="width=device-width, initial-scale=1" />
+		<title>PlanetDesk browser controller</title>
+		<style>
+			:root {
+				color-scheme: dark;
+				--bg: #0b0e14;
+				--panel: #151a24;
+				--line: #263041;
+				--text: #e7ecf5;
+				--muted: #8b98ad;
+				--accent: #4c9ffe;
+				--bad: #ff6b6b;
+				--good: #42d392;
+				font-family: system-ui, -apple-system, 'Segoe UI', sans-serif;
+			}
+			body {
+				margin: 0;
+				background: var(--bg);
+				color: var(--text);
+			}
+			header {
+				display: flex;
+				gap: 1rem;
+				align-items: center;
+				padding: 0.75rem 1rem;
+				border-bottom: 1px solid var(--line);
+				background: var(--panel);
+			}
+			header h1 {
+				font-size: 1rem;
+				margin: 0;
+				font-weight: 600;
+			}
+			main {
+				display: grid;
+				grid-template-columns: 320px 1fr;
+				height: calc(100vh - 52px);
+			}
+			form {
+				display: flex;
+				flex-direction: column;
+				gap: 0.75rem;
+				padding: 1rem;
+				border-right: 1px solid var(--line);
+				overflow: auto;
+			}
+			label {
+				display: flex;
+				flex-direction: column;
+				gap: 0.25rem;
+				font-size: 0.8rem;
+				color: var(--muted);
+			}
+			input {
+				padding: 0.5rem;
+				border-radius: 6px;
+				border: 1px solid var(--line);
+				background: #0e131b;
+				color: var(--text);
+				font: inherit;
+			}
+			button {
+				padding: 0.55rem 0.75rem;
+				border-radius: 6px;
+				border: 1px solid var(--line);
+				background: #1d2635;
+				color: var(--text);
+				font: inherit;
+				cursor: pointer;
+			}
+			button.primary {
+				background: var(--accent);
+				border-color: transparent;
+				color: #05101f;
+				font-weight: 600;
+			}
+			button:disabled {
+				opacity: 0.45;
+				cursor: default;
+			}
+			.row {
+				display: flex;
+				gap: 0.5rem;
+			}
+			.row > button {
+				flex: 1;
+			}
+			#stage {
+				position: relative;
+				display: flex;
+				align-items: center;
+				justify-content: center;
+				background: #05070a;
+				overflow: hidden;
+			}
+			canvas {
+				max-width: 100%;
+				max-height: 100%;
+				outline: none;
+				background: #000;
+			}
+			canvas:focus {
+				outline: 2px solid var(--accent);
+			}
+			#hint {
+				position: absolute;
+				inset: auto 0 1rem 0;
+				text-align: center;
+				color: var(--muted);
+				font-size: 0.85rem;
+				pointer-events: none;
+			}
+			#status {
+				display: grid;
+				grid-template-columns: auto 1fr;
+				gap: 0.25rem 0.75rem;
+				font-size: 0.8rem;
+				color: var(--muted);
+			}
+			#status b {
+				color: var(--text);
+				font-weight: 500;
+			}
+			#error {
+				color: var(--bad);
+				font-size: 0.8rem;
+				min-height: 2.5em;
+				white-space: pre-wrap;
+			}
+			.ok {
+				color: var(--good);
+			}
+		</style>
+	</head>
+	<body>
+		<header>
+			<h1>PlanetDesk</h1>
+			<span id="badge" style="color: var(--muted); font-size: 0.8rem">idle</span>
+		</header>
+		<main>
+			<form id="connect">
+				<label>
+					Host address
+					<input id="address" placeholder="192.168.1.10:47820" required />
+				</label>
+				<label>
+					Certificate hash (SHA-256 hex)
+					<input id="hash" placeholder="64 hex characters" required minlength="64" />
+				</label>
+				<label>
+					Firebase ID token (optional for local testing)
+					<input id="token" placeholder="eyJhbGciOi..." />
+				</label>
+				<div class="row">
+					<label style="flex: 1">
+						FPS
+						<input id="fps" type="number" min="0" max="240" value="60" />
+					</label>
+					<label style="flex: 1">
+						Bitrate (kbps)
+						<input id="bitrate" type="number" min="0" step="500" value="12000" />
+					</label>
+				</div>
+				<div class="row">
+					<button id="connectButton" class="primary" type="submit">Connect</button>
+					<button id="disconnectButton" type="button" disabled>Disconnect</button>
+				</div>
+				<button id="controlButton" type="button" disabled>Take control (fullscreen)</button>
+				<div class="row">
+					<button id="muteButton" type="button" disabled>Mute</button>
+					<button id="audioButton" type="button" disabled>Audio off</button>
+				</div>
+				<div id="error"></div>
+				<div id="status">
+					<span>transport</span><b id="sTransport">-</b>
+					<span>stream</span><b id="sStream">-</b>
+					<span>codec</span><b id="sCodec">-</b>
+					<span>rtt</span><b id="sRtt">-</b>
+					<span>decode</span><b id="sFps">-</b>
+					<span>gamepad</span><b id="sPad">-</b>
+					<span>webcodecs</span><b id="sCodecSupport">checking…</b>
+				</div>
+			</form>
+			<div id="stage">
+				<canvas id="screen" width="1280" height="720" tabindex="0"></canvas>
+				<p id="hint">Connect, then press “Take control” to capture keyboard and mouse.</p>
+			</div>
+		</main>
+		<script type="module" src="/src/demo.ts"></script>
+	</body>
+</html>
