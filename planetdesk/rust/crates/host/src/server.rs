@@ -1199,9 +1199,16 @@ async fn handle(io: SessionIo, cfg: SessionConfig) -> Result<()> {
                     // The updater needs to drop its installer even when the
                     // user has switched ordinary file transfer off; only the
                     // dedicated update folder is reachable this way.
-                    let allowed = crate::settings::file_transfer_enabled()
-                        || crate::update::is_update_path(&up.path);
-                    let result = if allowed {
+                    let is_update = crate::update::is_update_path(&up.path);
+                    let allowed = crate::settings::file_transfer_enabled() || is_update;
+                    let result = if is_update {
+                        crate::update::write_update_chunk(
+                            &up.path,
+                            up.offset,
+                            &up.data,
+                            up.truncate,
+                        )
+                    } else if allowed {
                         crate::files::write_chunk(&up.path, up.offset, &up.data, up.truncate)
                     } else {
                         v1::FileUpload {

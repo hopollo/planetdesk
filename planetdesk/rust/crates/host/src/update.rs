@@ -65,6 +65,55 @@ pub fn is_update_path(path: &str) -> bool {
     shared::path_within(&dir, Path::new(path.trim()))
 }
 
+/// Writes one chunk of an uploaded installer into the update folder.
+///
+/// The ordinary file writer confines writes to the signed-in user's profile,
+/// so it refused every installer chunk and the apply then found nothing.
+/// `path` must already have passed `is_update_path`.
+pub fn write_update_chunk(path: &str, offset: u64, data: &[u8], truncate: bool) -> v1::FileUpload {
+    use std::io::{Seek, SeekFrom, Write};
+    let mut reply = v1::FileUpload {
+        path: path.to_string(),
+        offset,
+        data: Vec::new(),
+        truncate: false,
+        written: 0,
+        error: String::new(),
+    };
+    let target = Path::new(path.trim());
+    let is_exe = target
+        .extension()
+        .and_then(|ext| ext.to_str())
+        .is_some_and(|ext| ext.eq_ignore_ascii_case("exe"));
+    let in_folder = ensure_update_dir()
+        .and_then(std::fs::canonicalize)
+        .ok()
+        .zip(
+            target
+                .parent()
+                .and_then(|parent| std::fs::canonicalize(parent).ok()),
+        )
+        .is_some_and(|(dir, parent)| dir == parent);
+    if !is_exe || !in_folder {
+        reply.error = "only an installer directly in the update folder".into();
+        return reply;
+    }
+    let result = (|| -> std::io::Result<()> {
+        let mut file = std::fs::OpenOptions::new()
+            .create(true)
+            .write(true)
+            .truncate(truncate)
+            .open(target)?;
+        file.seek(SeekFrom::Start(offset))?;
+        file.write_all(data)
+    })();
+    match result {
+        Ok(()) => reply.written = data.len() as u64,
+        Err(e) => reply.error = e.to_string(),
+    }
+    reply
+}
+
 /// True for this install's own cached setup: the one file the controller may
 /// always read, even with ordinary file transfer switched off.
 pub fn is_own_setup(path: &str) -> bool {
