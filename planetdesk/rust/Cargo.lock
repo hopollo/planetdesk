@@ -3109,7 +3109,7 @@ checksum = "b4596b6d070b27117e987119b4dac604f3c58cfb0b191112e24771b2faeac1a6"
 
 [[package]]
 name = "planetdesk-account"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "rand 0.8.8",
@@ -3120,7 +3120,7 @@ dependencies = [
 
 [[package]]
 name = "planetdesk-cli"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3135,7 +3135,7 @@ dependencies = [
 
 [[package]]
 name = "planetdesk-client"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3157,7 +3157,7 @@ dependencies = [
 
 [[package]]
 name = "planetdesk-core"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "bytes",
@@ -3174,7 +3174,7 @@ dependencies = [
 
 [[package]]
 name = "planetdesk-desktop"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "arboard",
@@ -3196,7 +3196,7 @@ dependencies = [
 
 [[package]]
 name = "planetdesk-host"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",
@@ -3231,7 +3231,7 @@ dependencies = [
 
 [[package]]
 name = "planetdesk-ipc"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "serde",
@@ -3242,7 +3242,7 @@ dependencies = [
 
 [[package]]
 name = "planetdesk-protocol"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "prost",
  "prost-build",
@@ -3251,7 +3251,7 @@ dependencies = [
 
 [[package]]
 name = "planetdesk-relay"
-version = "0.1.0"
+version = "0.1.1"
 dependencies = [
  "anyhow",
  "async-trait",

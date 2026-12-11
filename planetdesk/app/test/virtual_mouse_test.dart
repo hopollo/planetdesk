@@ -15,8 +15,22 @@ void main() {
       onDrag: (d) => events.add('drag ${d.dx},${d.dy}'),
       onDragStart: () => events.add('dragStart'),
       onDragEnd: () => events.add('dragEnd'),
-      onButton: (mask, down) => events.add('${down ? 'down' : 'up'} $mask'),
-      onScroll: (dy) => events.add('scroll $dy'),
+    );
+  }
+
+  Widget buttons({bool roller = false}) {
+    return MaterialApp(
+      home: Scaffold(
+        body: Center(
+          child: VirtualMouseButtons(
+            roller: roller,
+            onButton: (mask, down) =>
+                events.add('${down ? 'down' : 'up'} $mask'),
+            onScroll: (dy) => events.add('scroll $dy'),
+            onDrag: (d) => events.add('drag ${d.dx},${d.dy}'),
+          ),
+        ),
+      ),
     );
   }
 
@@ -28,19 +42,16 @@ void main() {
     );
   }
 
-  Offset bodyOrigin(WidgetTester tester) =>
-      tester.getTopLeft(find.byType(VirtualMouse)) + VirtualMouse.bodyOffset;
-
   testWidgets('collapsed mouse is a bubble that expands when tapped', (
     tester,
   ) async {
     await tester.pumpWidget(host(expanded: false));
 
     expect(tester.getSize(find.byType(VirtualMouse)), VirtualMouse.puckSize);
-    expect(find.byIcon(Icons.mouse), findsOneWidget);
+    expect(find.byIcon(Icons.mouse_outlined), findsOneWidget);
     expect(find.byIcon(Icons.close), findsNothing);
 
-    await tester.tap(find.byIcon(Icons.mouse));
+    await tester.tap(find.byIcon(Icons.mouse_outlined));
     expect(events, ['expand']);
   });
 
@@ -56,18 +67,19 @@ void main() {
     expect(events, ['collapse']);
   });
 
-  testWidgets('left and right halves press and release their buttons', (
-    tester,
-  ) async {
-    await tester.pumpWidget(host(expanded: true));
-    final origin = bodyOrigin(tester);
+  testWidgets('left and right buttons press and release', (tester) async {
+    await tester.pumpWidget(buttons());
 
-    final left = await tester.startGesture(origin + const Offset(20, 30));
+    final left = await tester.startGesture(
+      tester.getCenter(find.byKey(const Key('vm-left'))),
+    );
     await tester.pump();
     await left.up();
     await tester.pump();
 
-    final right = await tester.startGesture(origin + const Offset(90, 30));
+    final right = await tester.startGesture(
+      tester.getCenter(find.byKey(const Key('vm-right'))),
+    );
     await tester.pump();
     await right.up();
     await tester.pump();
@@ -75,39 +87,33 @@ void main() {
     expect(events, ['down 1', 'up 1', 'down 2', 'up 2']);
   });
 
-  testWidgets('middle button sends mask 4', (tester) async {
-    await tester.pumpWidget(host(expanded: true));
-    final origin = bodyOrigin(tester);
-    final middle =
-        origin + Offset(55, VirtualMouse.expandedSize.height * 0.78 + 11);
+  testWidgets('roller centre tap is a middle click', (tester) async {
+    await tester.pumpWidget(buttons(roller: true));
 
-    final gesture = await tester.startGesture(middle);
-    await tester.pump();
-    await gesture.up();
+    await tester.tap(find.byKey(const Key('vm-roller')));
     await tester.pump();
 
     expect(events, ['down 4', 'up 4']);
   });
 
-  testWidgets('wheel arrows scroll up and down', (tester) async {
-    await tester.pumpWidget(host(expanded: true));
-    final origin = bodyOrigin(tester);
+  testWidgets('roller ends scroll up and down', (tester) async {
+    await tester.pumpWidget(buttons(roller: true));
+    final top = tester.getTopLeft(find.byKey(const Key('vm-roller')));
 
-    await tester.tapAt(origin + const Offset(49, 36));
+    await tester.tapAt(top + const Offset(15, 10));
     await tester.pump();
-    await tester.tapAt(origin + const Offset(61, 36));
+    await tester.tapAt(top + const Offset(15, 100));
     await tester.pump();
 
     expect(events, ['scroll -120', 'scroll 120']);
   });
 
-  testWidgets('dragging the palm rest reports travel and start/end', (
-    tester,
-  ) async {
+  testWidgets('dragging the pad reports travel and start/end', (tester) async {
     await tester.pumpWidget(host(expanded: true));
-    final origin = bodyOrigin(tester);
 
-    final gesture = await tester.startGesture(origin + const Offset(15, 115));
+    final gesture = await tester.startGesture(
+      tester.getCenter(find.byKey(const Key('vm-pad'))),
+    );
     await tester.pump();
     await gesture.moveBy(const Offset(12, -9));
     await tester.pump();

@@ -292,7 +292,7 @@ pub struct Shared {
     /// Decoded picture size on the hardware path.
     pub video_w: u32,
     pub video_h: u32,
-    /// Newest chunk of host system audio, interleaved i16.
+    /// Queued host system audio not yet read by the app, interleaved i16.
     pub audio: Option<Vec<i16>>,
     pub audio_rate: u32,
     pub audio_channels: u16,

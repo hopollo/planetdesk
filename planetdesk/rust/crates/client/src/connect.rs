@@ -852,7 +852,16 @@ async fn run_stream(
                         (sum_sq / audio.pcm.len() as f64).sqrt()
                     };
                     s.audio_rms = rms as f32;
-                    s.audio = Some(audio.pcm);
+                    // Queue instead of overwriting: the app drains on its own
+                    // clock, so keeping only the newest chunk dropped audio.
+                    // Cap the backlog (~250 ms) so latency cannot grow.
+                    let max = (audio.sample_rate as usize * audio.channels.max(1) as usize) / 4;
+                    let q = s.audio.get_or_insert_with(Vec::new);
+                    q.extend_from_slice(&audio.pcm);
+                    if max > 0 && q.len() > max {
+                        let drop = q.len() - max;
+                        q.drain(..drop);
+                    }
                 }
                 continue;
             }

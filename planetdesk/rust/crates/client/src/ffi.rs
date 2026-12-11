@@ -400,11 +400,10 @@ pub extern "C" fn pd_frame_size(client: *mut Client) -> usize {
     size
 }
 
-/// Copies the newest audio chunk (interleaved i16) into `out`.
+/// Drains queued audio (interleaved i16) into `out`, up to `cap` samples.
 ///
-/// Returns the sample count copied, 0 when no audio has arrived yet, or -1
-/// when `cap` is too small. Format comes from `pd_status` (`audio_rate`,
-/// `audio_channels`).
+/// Returns the sample count copied (0 when nothing is queued) or -1 on bad
+/// arguments. Format comes from `pd_status` (`audio_rate`, `audio_channels`).
 #[no_mangle]
 pub extern "C" fn pd_audio_read(client: *mut Client, out: *mut i16, cap: usize) -> i32 {
     if client.is_null() || out.is_null() {
@@ -412,17 +411,21 @@ pub extern "C" fn pd_audio_read(client: *mut Client, out: *mut i16, cap: usize) 
     }
     let client = unsafe { &*client };
     let shared = client.shared();
-    let guard = crate::lock_shared(&shared);
-    let Some(pcm) = guard.audio.as_ref() else {
+    let mut guard = crate::lock_shared(&shared);
+    // Whole frames only, so stereo channels never swap sides.
+    let ch = (guard.audio_channels as usize).max(1);
+    let Some(pcm) = guard.audio.as_mut() else {
         return 0;
     };
-    if cap < pcm.len() {
-        return -1;
+    let n = pcm.len().min(cap) / ch * ch;
+    if n == 0 {
+        return 0;
     }
     unsafe {
-        std::ptr::copy_nonoverlapping(pcm.as_ptr(), out, pcm.len());
+        std::ptr::copy_nonoverlapping(pcm.as_ptr(), out, n);
     }
-    pcm.len() as i32
+    pcm.drain(..n);
+    n as i32
 }
 
 /// Enables or disables host system-audio streaming (1 = on, 0 = off).

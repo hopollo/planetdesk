@@ -213,6 +213,21 @@ class MainActivity : FlutterActivity() {
                             "manufacturer" to android.os.Build.MANUFACTURER,
                         )
                     )
+                    "openUrl" -> {
+                        // Only the PlanetDesk download page, so the channel
+                        // cannot be used to open arbitrary links.
+                        val url = call.argument<String>("url") ?: ""
+                        if (!url.startsWith("https://www.hopollo.fr/")) {
+                            result.error("bad_url", "url not allowed", null)
+                        } else {
+                            try {
+                                startActivity(Intent(Intent.ACTION_VIEW, Uri.parse(url)))
+                                result.success(null)
+                            } catch (e: Exception) {
+                                result.error("no_browser", e.message, null)
+                            }
+                        }
+                    }
                     else -> result.notImplemented()
                 }
             }
@@ -696,9 +711,9 @@ class MainActivity : FlutterActivity() {
             AudioFormat.ENCODING_PCM_16BIT,
         )
         if (minBuf <= 0) return false
-        // Two minimum buffers: enough to absorb Dart's timer jitter, small
-        // enough to stay ~100 ms behind the host.
-        val bufSize = minBuf * 2
+        // Room for ~200 ms: Dart pushes every 40 ms with jitter, and a
+        // non-blocking write drops whatever does not fit.
+        val bufSize = maxOf(minBuf * 2, rate * maxOf(ch, 1) * 2 / 5)
         val created = AudioTrack.Builder()
             .setAudioAttributes(
                 AudioAttributes.Builder()

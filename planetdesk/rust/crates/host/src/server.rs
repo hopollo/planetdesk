@@ -379,9 +379,7 @@ async fn handle(io: SessionIo, cfg: SessionConfig) -> Result<()> {
     caps.can_self_update = crate::update::can_self_update();
     let hello = Envelope {
         seq,
-        body: Some(v1::envelope::Body::Capabilities(
-            caps,
-        )),
+        body: Some(v1::envelope::Body::Capabilities(caps)),
     };
     out_tx.send(encode_envelope(&hello)?).await.ok();
 
@@ -1228,11 +1226,8 @@ async fn handle(io: SessionIo, cfg: SessionConfig) -> Result<()> {
                     // session loop, which is reached after Hello auth. It
                     // checks the folder, the extension, the hash and that the
                     // claimed version is strictly newer than this build.
-                    match crate::update::validate_apply(
-                        &apply.path,
-                        &apply.version,
-                        &apply.sha256,
-                    ) {
+                    match crate::update::validate_apply(&apply.path, &apply.version, &apply.sha256)
+                    {
                         Ok(path) => {
                             info!(
                                 version = %apply.version,

@@ -1,4 +1,4 @@
-﻿//! PlanetDesk host agent.
+//! PlanetDesk host agent.
 //!
 //! Usage:
 //!   planetdesk                      open the controller
@@ -36,6 +36,7 @@ mod draw;
 mod encode;
 mod files;
 mod gamepad;
+mod github_update;
 mod i18n;
 mod inject;
 mod mf;
@@ -99,6 +100,11 @@ fn main() -> Result<()> {
     // Keep the PC awake while the setting is on. The worker polls the saved
     // switch so a change in the window takes effect without a restart.
     system::start_prevent_sleep();
+
+    // Installed hosts follow the public GitHub releases.
+    if service_session {
+        github_update::start();
+    }
 
     if args.iter().any(|a| a == "--allow-power") {
         system::set_allow_power(true);
@@ -393,7 +399,9 @@ fn log_file() -> std::path::PathBuf {
     let local = std::env::var("LOCALAPPDATA").unwrap_or_default();
     if local.to_ascii_lowercase().contains("systemprofile") {
         if let Ok(data) = std::env::var("ProgramData") {
-            return std::path::PathBuf::from(data).join("PlanetDesk").join("host.log");
+            return std::path::PathBuf::from(data)
+                .join("PlanetDesk")
+                .join("host.log");
         }
     }
     let base = std::env::var("LOCALAPPDATA")

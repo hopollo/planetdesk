@@ -11,7 +11,7 @@
 #define MyAppName "PlanetDesk"
 #define MyAppExeName "planetdesk.exe"
 #define MySetupName "PlanetDesk-Setup.exe"
-#define MyAppVersion "0.1.0"
+#define MyAppVersion "0.1.1"
 #define MyAppPublisher "PlanetDesk"
 #define ServiceName "PlanetDeskHost"
 #define FirewallRuleQuic "PlanetDesk Host (QUIC 47820)"

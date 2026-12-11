@@ -109,7 +109,8 @@ pub fn validate_apply(path: &str, version: &str, sha256: &[u8]) -> Result<PathBu
     if sha256.len() != 32 {
         return Err("bad installer hash".into());
     }
-    let actual = shared::sha256_file(candidate).map_err(|e| format!("cannot hash installer: {e}"))?;
+    let actual =
+        shared::sha256_file(candidate).map_err(|e| format!("cannot hash installer: {e}"))?;
     if actual != sha256 {
         return Err("installer hash mismatch".into());
     }
@@ -151,16 +152,18 @@ mod tests {
     fn only_executables_inside_the_update_folder_pass_the_cheap_checks() {
         assert!(!is_update_path("C:\\Windows\\System32\\cmd.exe"));
         // A path that looks inside but escapes through `..` is rejected.
-        let escaped = shared::host_update_dir()
-            .join("..")
-            .join("evil.exe");
+        let escaped = shared::host_update_dir().join("..").join("evil.exe");
         assert!(!is_update_path(&escaped.display().to_string()));
     }
 
     #[test]
     fn a_non_exe_is_refused_before_touching_the_disk() {
-        let err = validate_apply("C:\\ProgramData\\PlanetDesk\\update\\a.txt", "9.9.9", &[0u8; 32])
-            .unwrap_err();
+        let err = validate_apply(
+            "C:\\ProgramData\\PlanetDesk\\update\\a.txt",
+            "9.9.9",
+            &[0u8; 32],
+        )
+        .unwrap_err();
         assert!(err.contains(".exe"), "{err}");
     }
 }

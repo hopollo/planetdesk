@@ -464,14 +464,19 @@ mod tests {
         a.peers.get_mut("10.0.0.7").unwrap().locked_until =
             Some(Instant::now() - Duration::from_secs(1));
         let code = a.armed.as_ref().unwrap().code.clone();
-        assert!(a.authorize("123456789", &wrong(&code), "10.0.0.7:2").is_err());
+        assert!(a
+            .authorize("123456789", &wrong(&code), "10.0.0.7:2")
+            .is_err());
         for _ in 0..PEER_ATTEMPTS {
             let _ = a.authorize("123456789", &wrong(&code), "10.0.0.7:3");
         }
         let second = a.peers.get("10.0.0.7").unwrap();
         assert_eq!(second.rounds, 2);
         let waited = second.locked_until.unwrap().duration_since(Instant::now());
-        assert!(waited > BACKOFF_BASE + Duration::from_secs(5), "waited {waited:?}");
+        assert!(
+            waited > BACKOFF_BASE + Duration::from_secs(5),
+            "waited {waited:?}"
+        );
         // The code itself is still armed: a correct guess is only refused while
         // the address is waiting, never burned.
         assert!(a.authorize("123456789", &code, "10.0.0.7:4").is_err());
@@ -523,7 +528,9 @@ mod tests {
     fn a_code_is_case_and_separator_insensitive_but_not_loose() {
         let mut a = armed();
         let code = a.armed.as_ref().unwrap().code.clone();
-        assert!(a.authorize("123456789", &wrong(&code), "1.2.3.4:5").is_err());
+        assert!(a
+            .authorize("123456789", &wrong(&code), "1.2.3.4:5")
+            .is_err());
         assert!(a.armed.is_some());
         let spaced = format!("{} {}", &code[..3], &code[3..]);
         assert!(a.authorize("123456789", &spaced, "1.2.3.4:5").is_ok());

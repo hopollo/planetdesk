@@ -1,4 +1,4 @@
-﻿//! Host-side file system access for the controller: browse, download, upload.
+//! Host-side file system access for the controller: browse, download, upload.
 //!
 //! Everything is anchored on plain `std::fs` paths. An empty path lists the
 //! drives, `~` expands to the user profile, and a bare drive letter (`C:`) is
@@ -239,10 +239,7 @@ fn console_profile() -> Option<PathBuf> {
             GetUserProfileDirectoryW(user.token, Some(PWSTR(buffer.as_mut_ptr())), &mut len)
         } {
             Ok(()) => {
-                let end = buffer
-                    .iter()
-                    .position(|c| *c == 0)
-                    .unwrap_or(buffer.len());
+                let end = buffer.iter().position(|c| *c == 0).unwrap_or(buffer.len());
                 let text = String::from_utf16_lossy(&buffer[..end]);
                 return if text.is_empty() {
                     None
@@ -518,8 +515,7 @@ mod tests {
         let outside = TempDir::new("link-out");
         let link = root.path().join("shortcut");
         #[cfg(windows)]
-        let created =
-            std::os::windows::fs::symlink_dir(outside.path(), &link).is_ok();
+        let created = std::os::windows::fs::symlink_dir(outside.path(), &link).is_ok();
         #[cfg(not(windows))]
         let created = std::os::unix::fs::symlink(outside.path(), &link).is_ok();
         if !created {

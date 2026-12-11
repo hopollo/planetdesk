@@ -39,9 +39,8 @@ use windows::Win32::Security::{
     TOKEN_ADJUST_PRIVILEGES, TOKEN_ALL_ACCESS, TOKEN_PRIVILEGES, TOKEN_QUERY,
 };
 use windows::Win32::System::RemoteDesktop::{
-    WTSActive, WTSDisconnected, WTSEnumerateSessionsW, WTSFreeMemory,
-    WTSGetActiveConsoleSessionId, WTSQueryUserToken, WTS_CURRENT_SERVER_HANDLE,
-    WTS_SESSION_INFOW,
+    WTSActive, WTSDisconnected, WTSEnumerateSessionsW, WTSFreeMemory, WTSGetActiveConsoleSessionId,
+    WTSQueryUserToken, WTS_CURRENT_SERVER_HANDLE, WTS_SESSION_INFOW,
 };
 use windows::Win32::System::Threading::{
     CreateEventW, CreateProcessAsUserW, GetCurrentProcess, GetExitCodeProcess, OpenProcessToken,
@@ -567,7 +566,6 @@ fn host_running_in_session(session: u32) -> bool {
     }
     true
 }
-
 
 fn spawn_in_session(session: u32, exe: &Path) -> Result<Child> {
     enable_host_privileges();

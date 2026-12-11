@@ -36,6 +36,11 @@ pub fn start_prevent_sleep() {
         });
 }
 
+/// Wakes the monitor and keeps it on while the calling (capture) thread runs.
+pub fn keep_display_on() {
+    imp::keep_display_on();
+}
+
 /// Returns Err(message) when the action is refused or unsupported.
 pub fn dispatch(kind: Kind) -> Result<&'static str, String> {
     match kind {
@@ -92,10 +97,13 @@ mod imp {
     const KEYEVENTF_KEYUP: u32 = 0x0002;
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
+    const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
+    const MOUSEEVENTF_MOVE: u32 = 0x0001;
 
     #[allow(non_snake_case)]
     extern "system" {
         fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
+        fn mouse_event(flags: u32, dx: i32, dy: i32, data: u32, extra: usize);
         fn LockWorkStation() -> i32;
         fn SetThreadExecutionState(flags: u32) -> u32;
     }
@@ -144,6 +152,20 @@ mod imp {
         }
     }
 
+    /// Turns a sleeping monitor back on and keeps it on for as long as the
+    /// calling thread lives. Desktop duplication produces no frames while the
+    /// display is off, so a viewer would otherwise see nothing until someone
+    /// touched the PC. A one-pixel jiggle counts as user input, which is what
+    /// actually powers the panel back up; the execution state alone does not.
+    pub fn keep_display_on() {
+        // SAFETY: plain bitmask / relative move of one pixel and back.
+        unsafe {
+            SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
+            mouse_event(MOUSEEVENTF_MOVE, 1, 0, 0, 0);
+            mouse_event(MOUSEEVENTF_MOVE, -1, 0, 0, 0);
+        }
+    }
+
     pub fn launch(exe: &str) -> Result<(), String> {
         std::process::Command::new(exe)
             .spawn()
@@ -184,6 +206,7 @@ mod imp {
     }
     pub fn volume_mute() {}
     pub fn prevent_sleep(_on: bool) {}
+    pub fn keep_display_on() {}
     pub fn launch(_exe: &str) -> Result<(), String> {
         Err("launching apps is only implemented on Windows".to_string())
     }

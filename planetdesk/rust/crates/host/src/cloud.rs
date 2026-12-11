@@ -13,7 +13,7 @@ use std::sync::{Arc, Mutex, OnceLock};
 use std::time::Duration;
 
 use anyhow::{bail, Context, Result};
-use planetdesk_core::relay::{self, ClientMsg, DeviceInfo, ServerMsg, Sender};
+use planetdesk_core::relay::{self, ClientMsg, DeviceInfo, Sender, ServerMsg};
 use planetdesk_core::SessionConfig;
 use tokio::sync::{Notify, Semaphore};
 use tracing::{debug, info, warn};
@@ -179,7 +179,10 @@ async fn link(address: &str) -> Result<Outcome> {
     match tokio::time::timeout(AUTH_TIMEOUT, conn.recv()).await {
         Ok(Some(ServerMsg::Authed { uid })) if uid == session.uid => {}
         Ok(Some(ServerMsg::Authed { uid })) => {
-            bail!("the relay reports uid {uid} for the uid {} session", session.uid)
+            bail!(
+                "the relay reports uid {uid} for the uid {} session",
+                session.uid
+            )
         }
         Ok(Some(ServerMsg::Error { message })) => {
             bail!("the relay refused this PC's account token: {message}")

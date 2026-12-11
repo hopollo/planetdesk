@@ -1020,30 +1020,30 @@ class _VirtualControlsLayerState extends State<VirtualControlsLayer> {
     );
   }
 
+  /// Small, faint corner button: it must stay reachable without covering
+  /// the game. Full strength only while editing.
   Widget _editChip() {
     return Positioned(
-      left: 12,
-      top: 64,
+      left: 4,
+      top: 4,
       child: SafeArea(
-        child: Material(
-          color: Colors.black.withValues(alpha: 0.55),
-          borderRadius: BorderRadius.circular(18),
-          child: InkWell(
-            key: const Key('vc-edit-toggle'),
-            borderRadius: BorderRadius.circular(18),
-            onTap: _toggleEditing,
-            child: const Padding(
-              padding: EdgeInsets.symmetric(horizontal: 14, vertical: 8),
-              child: Row(
-                mainAxisSize: MainAxisSize.min,
-                children: [
-                  Icon(Icons.tune, size: 18, color: Colors.white),
-                  SizedBox(width: 6),
-                  Text(
-                    'Contrôles',
-                    style: TextStyle(color: Colors.white, fontSize: 13),
-                  ),
-                ],
+        child: Opacity(
+          opacity: _editing ? 1 : 0.35,
+          child: Material(
+            color: Colors.black.withValues(alpha: 0.4),
+            shape: const CircleBorder(),
+            child: InkWell(
+              key: const Key('vc-edit-toggle'),
+              customBorder: const CircleBorder(),
+              onTap: _toggleEditing,
+              child: const Padding(
+                padding: EdgeInsets.all(6),
+                child: Icon(
+                  Icons.tune,
+                  size: 16,
+                  color: Colors.white,
+                  semanticLabel: 'Edit controls',
+                ),
               ),
             ),
           ),

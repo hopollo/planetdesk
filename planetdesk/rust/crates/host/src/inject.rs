@@ -325,7 +325,13 @@ mod imp {
             }
             let input = INPUT {
                 kind: 1,
-                ki: KEYBDINPUT { vk: 0, scan: *unit, flags, time: 0, extra: 0 },
+                ki: KEYBDINPUT {
+                    vk: 0,
+                    scan: *unit,
+                    flags,
+                    time: 0,
+                    extra: 0,
+                },
                 _pad: [0; 8],
             };
             // SAFETY: one well-formed INPUT, size passed matches the struct.

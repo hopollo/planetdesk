@@ -12,6 +12,7 @@ import 'package:flutter/services.dart';
 import '../keyboard/keyboard_sheet.dart';
 
 import '../../core/audio_sink.dart';
+import '../../core/device_store.dart';
 import '../../core/gamepad.dart';
 import '../../core/host_files.dart';
 import '../../core/models.dart';
@@ -315,6 +316,9 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   /// change schedules one more build to keep the view in step.
   Size? _typingBox;
 
+  /// Phone keyboard height seen on the previous build, to spot it closing.
+  double _lastImeInset = 0;
+
   void _setKeyboardOpen(bool open) {
     if (open) _typingFocusY = (_lastClick ?? _cursor).dy.clamp(0.0, 1.0);
     setState(() => _keyboardOpen = open);
@@ -415,6 +419,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   /// Connects [session] to the host without letting a rejected future escape
   /// as an unhandled error; a failure becomes the page's native error instead.
   void _startSession(NativeSession session) {
+    unawaited(DeviceStore.instance.markUsed(widget.device.id));
     unawaited(
       session
           .connect(
@@ -445,9 +450,13 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     _pumping = true;
     try {
       if (!await _audioSink.open(rate, channels)) return;
-      final n = session.readAudio(_audioBuf);
-      if (n > 0) {
+      // Drain everything queued since the last tick; the native side keeps
+      // a short backlog instead of only the newest chunk.
+      for (var i = 0; i < 4; i++) {
+        final n = session.readAudio(_audioBuf);
+        if (n <= 0) break;
         await _audioSink.write(Int16List.sublistView(_audioBuf, 0, n));
+        if (n < _audioBuf.length) break;
       }
     } finally {
       _pumping = false;
@@ -1160,40 +1169,6 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
           ),
         ),
       ),
-    );
-  }
-
-  Widget _remoteBadge() {
-    final session = _session;
-    if (session == null) return const SizedBox.shrink();
-    return ValueListenableBuilder<Map<String, dynamic>>(
-      valueListenable: session.stats,
-      builder: (context, stats, _) {
-        if (stats['transport'] != 'remote') return const SizedBox.shrink();
-        return Tooltip(
-          message: 'Connected through the cloud relay',
-          child: Container(
-            key: const Key('remote-badge'),
-            margin: const EdgeInsets.only(right: 6),
-            padding: const EdgeInsets.symmetric(horizontal: 10, vertical: 4),
-            decoration: BoxDecoration(
-              color: Colors.black.withValues(alpha: 0.45),
-              borderRadius: BorderRadius.circular(14),
-            ),
-            child: const Row(
-              mainAxisSize: MainAxisSize.min,
-              children: [
-                Icon(Icons.cloud_outlined, size: 14, color: Colors.white),
-                SizedBox(width: 5),
-                Text(
-                  'Remote',
-                  style: TextStyle(color: Colors.white, fontSize: 12),
-                ),
-              ],
-            ),
-          ),
-        );
-      },
     );
   }
 
@@ -2049,6 +2024,17 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     // session subtree (that would tear down the native video).
     final open = _keyboardOpen && !_desktop;
     final ime = MediaQuery.viewInsetsOf(context).bottom;
+    // The phone keyboard was dismissed (back gesture or its own hide key):
+    // leave keyboard mode too, so the key strip does not linger on screen.
+    final imeClosed = open && _lastImeInset > 0 && ime == 0;
+    _lastImeInset = open ? ime : 0;
+    if (imeClosed) {
+      WidgetsBinding.instance.addPostFrameCallback((_) {
+        if (mounted && _keyboardOpen && _lastImeInset == 0) {
+          _setKeyboardOpen(false);
+        }
+      });
+    }
     if (open) {
       final before = _typingBox;
       WidgetsBinding.instance.addPostFrameCallback((_) {
@@ -2091,6 +2077,36 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     );
   }
 
+  /// StarDesk-style buttons for the expanded mouse: the left/right pair at
+  /// the bottom centre of the picture and the scroll roller on its right.
+  List<Widget> _mouseButtons() {
+    final picture = _pictureRect();
+    if (picture.width <= 0 || picture.height <= 0) return const [];
+    const pair = VirtualMouseButtons.pairSize;
+    const roller = VirtualMouseButtons.rollerSize;
+    return [
+      Positioned(
+        left: picture.center.dx - pair.width / 2,
+        top: picture.bottom - pair.height - 24,
+        child: VirtualMouseButtons(
+          onButton: _mouseButton,
+          onScroll: _mouseScroll,
+          onDrag: _mouseDrag,
+        ),
+      ),
+      Positioned(
+        left: picture.right - roller.width - 20,
+        top: picture.bottom - roller.height - 100,
+        child: VirtualMouseButtons(
+          roller: true,
+          onButton: _mouseButton,
+          onScroll: _mouseScroll,
+          onDrag: _mouseDrag,
+        ),
+      ),
+    ];
+  }
+
   /// Places the on-screen mouse. The puck owns its own position (remembered in
   /// [_mouseCentre]); the host pointer is derived from the arrow tip.
   Widget _mouseOverlay() {
@@ -2125,8 +2141,6 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                   onDrag: _mouseDrag,
                   onDragStart: () {},
                   onDragEnd: () {},
-                  onButton: _mouseButton,
-                  onScroll: _mouseScroll,
                 ),
               ),
             );
@@ -2181,6 +2195,8 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       onPanel: () => setState(() => _panelOpen = !_panelOpen),
       onKeyboard: () => _setKeyboardOpen(!_keyboardOpen),
       onMouse: _toggleMouse,
+      mouseActive: _mouseOpen,
+      keyboardActive: _keyboardOpen,
       onVirtualControls: () => _setVirtualControls(!_vkEnabled),
       virtualControls: _vkEnabled,
       touchTools: !_desktop,
@@ -2279,14 +2295,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
                   children: [
-                    if (!_view.isIdentity) ...[
-                      _zoomChip(),
-                      const SizedBox(height: 6),
-                    ],
-                    Row(
-                      mainAxisSize: MainAxisSize.min,
-                      children: [_remoteBadge()],
-                    ),
+                    if (!_view.isIdentity) _zoomChip(),
                   ],
                 ),
               ),
@@ -2323,6 +2332,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
             ),
           ),
 
+        if (_mouseOpen && !_desktop && !_mouseCollapsed) ..._mouseButtons(),
         if (_mouseOpen && !_desktop) _mouseOverlay(),
 
         if (_panelOpen)
@@ -3595,6 +3605,8 @@ class _Rail extends StatelessWidget {
     required this.onMouse,
     required this.onVirtualControls,
     required this.virtualControls,
+    this.mouseActive = false,
+    this.keyboardActive = false,
     required this.touchTools,
     required this.onShowDesktop,
     required this.onTaskView,
@@ -3609,6 +3621,8 @@ class _Rail extends StatelessWidget {
   final VoidCallback onMouse;
   final VoidCallback onVirtualControls;
   final bool virtualControls;
+  final bool mouseActive;
+  final bool keyboardActive;
 
   /// False on a desktop controller, where the pointer and keys are real.
   final bool touchTools;
@@ -3624,26 +3638,32 @@ class _Rail extends StatelessWidget {
         active: panelOpen,
         onTap: onPanel,
       ),
-      _RailButton(
-        icon: Icons.edit_outlined,
-        label: 'Annoter',
-        active: annotating,
-        onTap: onAnnotate,
-      ),
+      if (touchTools)
+        _RailButton(
+          icon: Icons.mouse_outlined,
+          label: 'Mouse',
+          active: mouseActive,
+          onTap: onMouse,
+        ),
       _RailButton(
         icon: Icons.keyboard_alt_outlined,
         label: 'Keyboard',
+        active: keyboardActive,
         onTap: onKeyboard,
       ),
-      if (touchTools) ...[
-        _RailButton(icon: Icons.mouse_outlined, label: 'Mouse', onTap: onMouse),
+      if (touchTools)
         _RailButton(
           icon: Icons.sports_esports_outlined,
-          label: 'Contrôles',
+          label: 'Controls',
           active: virtualControls,
           onTap: onVirtualControls,
         ),
-      ],
+      _RailButton(
+        icon: Icons.edit_outlined,
+        label: 'Annotate',
+        active: annotating,
+        onTap: onAnnotate,
+      ),
       _RailButton(
         icon: Icons.desktop_windows_outlined,
         label: 'Desktop',

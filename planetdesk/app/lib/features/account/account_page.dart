@@ -13,11 +13,14 @@ class AccountPage extends StatefulWidget {
 }
 
 class _AccountPageState extends State<AccountPage> {
+  /// Only Google sign-in is offered for now; flip to bring email back.
+  static const _emailSignInEnabled = false;
   final _account = Account.instance;
   final _email = TextEditingController();
   final _password = TextEditingController();
   bool _createAccount = false;
   String? _syncMessage;
+  late bool _wasSignedIn = _account.signedIn;
 
   @override
   void initState() {
@@ -35,7 +38,23 @@ class _AccountPageState extends State<AccountPage> {
 
   void _refresh() {
     if (!mounted) return;
+    final justSignedIn = _account.signedIn && !_wasSignedIn;
+    _wasSignedIn = _account.signedIn;
     setState(() {});
+    if (justSignedIn) _returnToDevices();
+  }
+
+  /// After a fresh sign-in, load the account's PCs and go back to the list
+  /// so the user does not have to navigate back by hand.
+  Future<void> _returnToDevices() async {
+    try {
+      await DeviceSync.instance.refresh();
+    } catch (e) {
+      debugPrint('device list refresh after sign-in failed: $e');
+    }
+    if (!mounted) return;
+    final nav = Navigator.of(context);
+    if (nav.canPop()) nav.pop();
   }
 
   Future<void> _syncNow() async {
@@ -91,16 +110,18 @@ class _AccountPageState extends State<AccountPage> {
                   icon: const Icon(Icons.g_mobiledata, size: 26),
                   label: const Text('Continue with Google'),
                 ),
-                const SizedBox(height: 24),
-                _EmailForm(
-                  email: _email,
-                  password: _password,
-                  create: _createAccount,
-                  busy: account.busy,
-                  onToggleMode: () =>
-                      setState(() => _createAccount = !_createAccount),
-                  onSubmit: _submitEmail,
-                ),
+                if (_emailSignInEnabled) ...[
+                  const SizedBox(height: 24),
+                  _EmailForm(
+                    email: _email,
+                    password: _password,
+                    create: _createAccount,
+                    busy: account.busy,
+                    onToggleMode: () =>
+                        setState(() => _createAccount = !_createAccount),
+                    onSubmit: _submitEmail,
+                  ),
+                ],
               ],
               if (account.signedIn) ...[
                 const SizedBox(height: 8),

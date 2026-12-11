@@ -16,9 +16,38 @@ class DeviceStore extends ChangeNotifier {
   static final DeviceStore instance = DeviceStore._();
 
   static const _fileName = 'devices.json';
+  static const _recentFileName = 'recent.json';
 
   List<Device> _devices = const [];
-  List<Device> get devices => List.unmodifiable(_devices);
+
+  /// Last time this phone opened each device (id -> epoch ms). Kept apart
+  /// from the device records, which account sync replaces wholesale.
+  Map<String, int> _lastUsed = {};
+
+  /// Most recently connected first; never-used devices keep their order.
+  List<Device> get devices {
+    final list = [..._devices];
+    final order = {for (var i = 0; i < list.length; i++) list[i].id: i};
+    list.sort((a, b) {
+      final byRecent = (_lastUsed[b.id] ?? 0).compareTo(_lastUsed[a.id] ?? 0);
+      return byRecent != 0 ? byRecent : order[a.id]!.compareTo(order[b.id]!);
+    });
+    return List.unmodifiable(list);
+  }
+
+  /// Records a connection so [device] moves to the top of the list.
+  Future<void> markUsed(String id) async {
+    _lastUsed = {..._lastUsed, id: DateTime.now().millisecondsSinceEpoch};
+    notifyListeners();
+    if (memoryOnly) return;
+    try {
+      final dir = _dir();
+      if (!await dir.exists()) await dir.create(recursive: true);
+      await _recentFile.writeAsString(jsonEncode(_lastUsed), flush: true);
+    } catch (_) {
+      // Ordering is cosmetic; never fail a session over it.
+    }
+  }
   bool get isEmpty => _devices.isEmpty;
 
   /// Tests run without touching the filesystem (dart:io futures hang the
@@ -42,12 +71,29 @@ class DeviceStore extends ChangeNotifier {
   }
 
   File get _file => File('${_dir().path}${Platform.pathSeparator}$_fileName');
+  File get _recentFile =>
+      File('${_dir().path}${Platform.pathSeparator}$_recentFileName');
+
+  Future<void> _loadRecent() async {
+    try {
+      final file = _recentFile;
+      if (!await file.exists()) return;
+      final raw = jsonDecode(await file.readAsString()) as Map<String, dynamic>;
+      _lastUsed = {
+        for (final e in raw.entries)
+          if (e.value is int) e.key: e.value as int,
+      };
+    } catch (_) {
+      _lastUsed = {};
+    }
+  }
 
   Future<void> load() async {
     if (memoryOnly) {
       notifyListeners();
       return;
     }
+    await _loadRecent();
     try {
       final file = _file;
       if (!await file.exists()) {

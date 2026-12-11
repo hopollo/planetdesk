@@ -1,5 +1,6 @@
 import 'package:flutter/foundation.dart' show defaultTargetPlatform, kIsWeb;
 import 'package:flutter/material.dart';
+import 'package:flutter/services.dart';
 
 import '../../core/account.dart';
 import '../../core/device_store.dart';
@@ -199,6 +200,8 @@ class _DevicesPageState extends State<DevicesPage> {
                     ),
                     const SizedBox(height: 12),
                   ],
+                const SizedBox(height: 8),
+                const _PcDownload(),
               ],
             ),
           ),
@@ -289,7 +292,38 @@ class _DevicesPageState extends State<DevicesPage> {
     if (trimmed.isEmpty || trimmed == device.name) return;
     DeviceSync.instance.rename(relayId, trimmed);
   }
+}
 
+class _PcDownload extends StatelessWidget {
+  const _PcDownload();
+
+  static const url = 'https://www.hopollo.fr/planetdesk';
+  static const _channel = MethodChannel('planetdesk/device');
+
+  Future<void> _open(BuildContext context) async {
+    final messenger = ScaffoldMessenger.of(context);
+    try {
+      await _channel.invokeMethod<void>('openUrl', {'url': url});
+    } catch (_) {
+      messenger.showSnackBar(
+        const SnackBar(content: Text('Open $url on your PC')),
+      );
+    }
+  }
+
+  @override
+  Widget build(BuildContext context) {
+    return Card(
+      key: const Key('pc-download'),
+      child: ListTile(
+        leading: const Icon(Icons.download_for_offline_outlined),
+        title: const Text('Get PlanetDesk for PC'),
+        subtitle: const Text('hopollo.fr/planetdesk'),
+        trailing: const Icon(Icons.open_in_new, size: 18),
+        onTap: () => _open(context),
+      ),
+    );
+  }
 }
 
 class _EmptyState extends StatelessWidget {
@@ -469,7 +503,6 @@ class _DeviceTile extends StatelessWidget {
       ),
     );
   }
-
 }
 
 class _StatusPill extends StatelessWidget {

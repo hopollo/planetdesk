@@ -460,6 +460,7 @@ mod imp {
         let handle = std::thread::Builder::new()
             .name("pd-capture-dxgi".into())
             .spawn(move || {
+                crate::system::keep_display_on();
                 let mut dupl = match Duplicator::open(&device, device_name.as_deref(), output_index)
                 {
                     Ok(d) => d,
