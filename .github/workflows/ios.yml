@@ -34,7 +34,11 @@ jobs:
 
       - name: Build the Rust client as a static library
         working-directory: planetdesk/rust
-        run: cargo build --release --target aarch64-apple-ios -p planetdesk-client --lib
+        env:
+          IPHONEOS_DEPLOYMENT_TARGET: "13.0"
+        # Only the static library: iOS never loads the cdylib, and linking it
+        # as a dylib fails for the C codecs.
+        run: cargo rustc --release --target aarch64-apple-ios -p planetdesk-client --lib --crate-type staticlib
 
       - uses: subosito/flutter-action@v2
         with:
