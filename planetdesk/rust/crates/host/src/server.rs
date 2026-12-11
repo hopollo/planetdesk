@@ -1777,10 +1777,20 @@ async fn start_video_gpu(
     // A capture being replaced (reconfigure, reconnect) releases its
     // duplication asynchronously, so give it a moment before giving up on the
     // zero-copy path.
+    // Probe on a throwaway thread: attaching to the input desktop (needed on
+    // the lock screen) fails on a thread that already used another desktop,
+    // and the async worker threads are reused.
     let mut attempt = 0;
-    let probe = loop {
-        match crate::capture_dxgi::Duplicator::open(&device, device_name.as_deref(), output_index) {
-            Ok(p) => break p,
+    let (width, height) = loop {
+        let (dev, name) = (device.clone(), device_name.clone());
+        let probe = std::thread::spawn(move || {
+            crate::capture_dxgi::Duplicator::open(&dev, name.as_deref(), output_index)
+                .map(|p| p.size())
+        })
+        .join()
+        .unwrap_or_else(|_| Err(anyhow!("duplication probe panicked")));
+        match probe {
+            Ok(size) => break size,
             Err(e) if attempt < 20 => {
                 attempt += 1;
                 debug!(error = %e, attempt, "DXGI duplication busy, retrying");
@@ -1789,8 +1799,6 @@ async fn start_video_gpu(
             Err(e) => return Err(e),
         }
     };
-    let (width, height) = probe.size();
-    drop(probe);
     if width < 16 || height < 16 {
         return Err(anyhow!("captured surface too small: {width}x{height}"));
     }

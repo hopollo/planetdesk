@@ -460,20 +460,75 @@ mod imp {
         let handle = std::thread::Builder::new()
             .name("pd-capture-dxgi".into())
             .spawn(move || {
+                // Windows refuses SetThreadDesktop on a thread that already
+                // used the old desktop, so after a lock/UAC/logon switch the
+                // same thread can never follow. Each capture run therefore gets
+                // a fresh thread that attaches before touching anything.
+                let mut failures = 0u32;
+                while !stop.load(Ordering::Relaxed) {
+                    let run = {
+                        let device = device.clone();
+                        let device_name = device_name.clone();
+                        let tx = tx.clone();
+                        let stop = stop.clone();
+                        let refresh = refresh.clone();
+                        std::thread::Builder::new()
+                            .name("pd-capture-run".into())
+                            .spawn(move || {
+                                capture_run(
+                                    &device,
+                                    device_name.as_deref(),
+                                    output_index,
+                                    min_interval,
+                                    started,
+                                    &tx,
+                                    &stop,
+                                    &refresh,
+                                    failures,
+                                )
+                            })
+                    };
+                    failures = match run.map(|h| h.join()) {
+                        Ok(Ok(next)) => next,
+                        _ => failures + 1,
+                    };
+                    if stop.load(Ordering::Relaxed) {
+                        break;
+                    }
+                    if failures == 1 || failures % 25 == 0 {
+                        tracing::warn!(attempts = failures, "capture stopped, restarting on a fresh thread");
+                    }
+                    std::thread::sleep(Duration::from_millis(200));
+                }
+            })?;
+        Ok(handle)
+    }
+
+    /// One capture run on the current (fresh) thread. Returns the failure
+    /// count to carry over when duplication is lost.
+    #[allow(clippy::too_many_arguments)]
+    fn capture_run(
+        device: &ID3D11Device,
+        device_name: Option<&str>,
+        output_index: u32,
+        min_interval: Duration,
+        started: Instant,
+        tx: &SyncSender<TextureFrame>,
+        stop: &AtomicBool,
+        refresh: &AtomicBool,
+        mut failures: u32,
+    ) -> u32 {
                 crate::system::keep_display_on();
-                let mut dupl = match Duplicator::open(&device, device_name.as_deref(), output_index)
-                {
+                let mut dupl = match Duplicator::open(device, device_name, output_index) {
                     Ok(d) => d,
                     Err(e) => {
-                        tracing::error!(error = %e, "DXGI duplication unavailable");
-                        return;
+                        if failures % 25 == 0 {
+                            tracing::warn!(error = %e, "could not open duplication, retrying");
+                        }
+                        return failures + 1;
                     }
                 };
                 let mut last_send = Instant::now() - min_interval;
-                // A monitor arriving or leaving invalidates the duplication and
-                // the reopen can fail (or lose access again) until the desktop
-                // settles, so keep trying instead of ending the capture.
-                let mut failures = 0u32;
                 while !stop.load(Ordering::Relaxed) {
                     if !min_interval.is_zero() && last_send.elapsed() < min_interval {
                         std::thread::sleep(min_interval - last_send.elapsed());
@@ -497,38 +552,11 @@ mod imp {
                         }
                         Ok(None) => {}
                         Err(e) => {
-                            failures += 1;
-                            if failures == 1 || failures % 25 == 0 {
-                                tracing::warn!(
-                                    error = %e,
-                                    attempts = failures,
-                                    "capture stopped, reopening"
-                                );
-                            } else {
-                                tracing::debug!(error = %e, "capture still stopped, reopening");
-                            }
-                            std::thread::sleep(Duration::from_millis(200));
-                            match Duplicator::open(&device, device_name.as_deref(), output_index) {
-                                Ok(d) => {
-                                    dupl = d;
-                                    last_send = Instant::now() - min_interval;
-                                }
-                                Err(e) => {
-                                    // The output is momentarily gone (display
-                                    // being reconfigured); retry next round.
-                                    if failures % 25 == 1 {
-                                        tracing::warn!(
-                                            error = %e,
-                                            "could not reopen duplication, retrying"
-                                        );
-                                    }
-                                    std::thread::sleep(Duration::from_millis(300));
-                                }
-                            }
+                            tracing::debug!(error = %e, "capture lost");
+                            return failures + 1;
                         }
                     }
                 }
-            })?;
-        Ok(handle)
+                failures
     }
 }

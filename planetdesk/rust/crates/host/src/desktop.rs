@@ -112,7 +112,17 @@ mod imp {
                 unsafe {
                     let _ = CloseDesktop(desktop);
                 }
-                tracing::trace!(error = %e, "SetThreadDesktop failed");
+                let wanted_new =
+                    ATTACHED_NAME.with(|slot| slot.borrow().as_deref() != name.as_deref());
+                if wanted_new {
+                    tracing::warn!(
+                        error = %e,
+                        desktop = name.as_deref().unwrap_or("?"),
+                        "cannot attach to the input desktop"
+                    );
+                } else {
+                    tracing::trace!(error = %e, "SetThreadDesktop failed");
+                }
                 false
             }
         }

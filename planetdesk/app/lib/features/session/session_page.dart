@@ -318,6 +318,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
 
   /// Phone keyboard height seen on the previous build, to spot it closing.
   double _lastImeInset = 0;
+  Timer? _imeCloseTimer;
 
   void _setKeyboardOpen(bool open) {
     if (open) _typingFocusY = (_lastClick ?? _cursor).dy.clamp(0.0, 1.0);
@@ -761,6 +762,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     _strokeRev.dispose();
     _videoFailure.dispose();
     _edgeTimer?.cancel();
+    _imeCloseTimer?.cancel();
     _audioSink.close();
     _gamepad?.stop();
     // Never leave the PC annotated once the view is gone, and do not keep the
@@ -882,9 +884,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     final session = _session;
     if (session == null) return;
     final stats = session.stats.value;
-    final displays =
-        (stats['displays'] as List?)?.cast<Map<String, dynamic>>() ??
-        const <Map<String, dynamic>>[];
+    final displays = _orderedDisplays(stats);
     if (displays.length < 2) {
       ScaffoldMessenger.of(context).showSnackBar(
         const SnackBar(content: Text('Only one screen is connected')),
@@ -1950,10 +1950,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                   ValueListenableBuilder<Map<String, dynamic>>(
                     valueListenable: _session!.stats,
                     builder: (context, stats, _) {
-                      final displays =
-                          (stats['displays'] as List?)
-                              ?.cast<Map<String, dynamic>>() ??
-                          const <Map<String, dynamic>>[];
+                      final displays = _orderedDisplays(stats);
                       if (displays.length < 2) return const SizedBox.shrink();
                       final current =
                           (stats['display_index'] as num?)?.toInt() ?? 0;
@@ -1978,7 +1975,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                                 size: 20,
                               ),
                               title: Text(
-                                'Monitor ${(d['index'] as num).toInt() + 1}',
+                                'Monitor ${_monitorNumber(stats, (d['index'] as num).toInt())}',
                               ),
                               subtitle: Text(_displaySubtitle(d)),
                               onTap: () {
@@ -2029,10 +2026,13 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     final imeClosed = open && _lastImeInset > 0 && ime == 0;
     _lastImeInset = open ? ime : 0;
     if (imeClosed) {
-      WidgetsBinding.instance.addPostFrameCallback((_) {
-        if (mounted && _keyboardOpen && _lastImeInset == 0) {
-          _setKeyboardOpen(false);
-        }
+      // Some keyboards report a zero inset for a frame while animating or
+      // switching, so only leave once it has stayed closed for a moment.
+      _imeCloseTimer?.cancel();
+      _imeCloseTimer = Timer(const Duration(milliseconds: 400), () {
+        if (!mounted || !_keyboardOpen || _lastImeInset != 0) return;
+        if (View.of(context).viewInsets.bottom > 0) return;
+        _setKeyboardOpen(false);
       });
     }
     if (open) {
@@ -2077,36 +2077,6 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     );
   }
 
-  /// StarDesk-style buttons for the expanded mouse: the left/right pair at
-  /// the bottom centre of the picture and the scroll roller on its right.
-  List<Widget> _mouseButtons() {
-    final picture = _pictureRect();
-    if (picture.width <= 0 || picture.height <= 0) return const [];
-    const pair = VirtualMouseButtons.pairSize;
-    const roller = VirtualMouseButtons.rollerSize;
-    return [
-      Positioned(
-        left: picture.center.dx - pair.width / 2,
-        top: picture.bottom - pair.height - 24,
-        child: VirtualMouseButtons(
-          onButton: _mouseButton,
-          onScroll: _mouseScroll,
-          onDrag: _mouseDrag,
-        ),
-      ),
-      Positioned(
-        left: picture.right - roller.width - 20,
-        top: picture.bottom - roller.height - 100,
-        child: VirtualMouseButtons(
-          roller: true,
-          onButton: _mouseButton,
-          onScroll: _mouseScroll,
-          onDrag: _mouseDrag,
-        ),
-      ),
-    ];
-  }
-
   /// Places the on-screen mouse. The puck owns its own position (remembered in
   /// [_mouseCentre]); the host pointer is derived from the arrow tip.
   Widget _mouseOverlay() {
@@ -2141,6 +2111,8 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                   onDrag: _mouseDrag,
                   onDragStart: () {},
                   onDragEnd: () {},
+                  onButton: _mouseButton,
+                  onScroll: _mouseScroll,
                 ),
               ),
             );
@@ -2332,7 +2304,6 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
             ),
           ),
 
-        if (_mouseOpen && !_desktop && !_mouseCollapsed) ..._mouseButtons(),
         if (_mouseOpen && !_desktop) _mouseOverlay(),
 
         if (_panelOpen)
@@ -2476,7 +2447,12 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                                     padding: const EdgeInsets.only(right: 6),
                                     child: _monitorTab(
                                       label: s.monitorTab(
-                                        ((d['index'] as num?)?.toInt() ?? 0),
+                                        _monitorNumber(
+                                              stats,
+                                              (d['index'] as num?)?.toInt() ??
+                                                  0,
+                                            ) -
+                                            1,
                                       ),
                                       active:
                                           ((d['index'] as num?)?.toInt() ??
@@ -2648,8 +2624,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   List<Map<String, dynamic>> _displaysOf(Map<String, dynamic> stats) =>
-      (stats['displays'] as List?)?.cast<Map<String, dynamic>>() ??
-      const <Map<String, dynamic>>[];
+      _orderedDisplays(stats);
 
   void _addVirtualDisplay() {
     setState(() => _virtualDisplayEnabled = true);
@@ -2799,7 +2774,13 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                   children: [
                     for (final d in displays)
                       _monitorTab(
-                        label: s.monitorTab((d['index'] as num?)?.toInt() ?? 0),
+                        label: s.monitorTab(
+                          _monitorNumber(
+                                stats,
+                                (d['index'] as num?)?.toInt() ?? 0,
+                              ) -
+                              1,
+                        ),
                         active:
                             ((d['index'] as num?)?.toInt() ?? 0) ==
                             activeDisplay,
@@ -3747,10 +3728,35 @@ String _displaySubtitle(Map<String, dynamic> display) {
   return w > 0 && h > 0 ? '$w×$h · $role' : role;
 }
 
+/// Host displays with the main monitor first, so "Monitor 1" is always the
+/// main screen (Windows enumeration order is not).
+List<Map<String, dynamic>> _orderedDisplays(Map<String, dynamic> stats) {
+  final list = [
+    ...?(stats['displays'] as List?)?.cast<Map<String, dynamic>>(),
+  ];
+  int rank(Map<String, dynamic> d) =>
+      d['virtual'] == true ? 2 : (d['primary'] == true ? 0 : 1);
+  list.sort((a, b) {
+    final r = rank(a).compareTo(rank(b));
+    return r != 0
+        ? r
+        : (a['index'] as num).toInt().compareTo((b['index'] as num).toInt());
+  });
+  return list;
+}
+
+/// "Monitor 1" style number for the host display at enumeration [index].
+int _monitorNumber(Map<String, dynamic> stats, int index) {
+  final at = _orderedDisplays(
+    stats,
+  ).indexWhere((d) => (d['index'] as num).toInt() == index);
+  return at < 0 ? index + 1 : at + 1;
+}
+
 /// "Monitor 2" for the display the host is currently capturing.
 String _monitorLabel(Map<String, dynamic> stats) {
   final index = (stats['display_index'] as num?)?.toInt() ?? 0;
-  return 'Monitor ${index + 1}';
+  return 'Monitor ${_monitorNumber(stats, index)}';
 }
 
 class _Panel extends StatelessWidget {
