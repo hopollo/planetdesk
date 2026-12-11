@@ -48,7 +48,13 @@ pub struct FilePanel {
     list_requested: bool,
     status: String,
     error: String,
-    download_dir: String,
+    /// Local pane: the folder on this PC that downloads land in.
+    local_dir: String,
+    local_edit: String,
+    local_entries: Vec<FileEntry>,
+    local_error: String,
+    local_selected: Option<usize>,
+    remote_selected: Option<usize>,
     download: Option<Download>,
     upload: Option<Upload>,
     local_path: String,
@@ -68,7 +74,12 @@ impl Default for FilePanel {
             list_requested: false,
             status: String::new(),
             error: String::new(),
-            download_dir: default_download_dir().display().to_string(),
+            local_dir: default_download_dir().display().to_string(),
+            local_edit: String::new(),
+            local_entries: Vec::new(),
+            local_error: String::new(),
+            local_selected: None,
+            remote_selected: None,
             download: None,
             upload: None,
             local_path: String::new(),
@@ -83,7 +94,11 @@ impl FilePanel {
     /// folder; with the panel in view they go to the browsed folder instead.
     pub fn queue(&mut self, client: &Client, paths: Vec<PathBuf>, into_browsed: bool, lang: Lang) {
         for path in paths.into_iter().filter(|p| p.is_file()) {
-            let Some(name) = path.file_name().and_then(|n| n.to_str()).map(str::to_string) else {
+            let Some(name) = path
+                .file_name()
+                .and_then(|n| n.to_str())
+                .map(str::to_string)
+            else {
                 continue;
             };
             let remote = if into_browsed && !self.path.is_empty() {
@@ -106,6 +121,7 @@ impl FilePanel {
         self.loading = true;
         self.error.clear();
         self.entries.clear();
+        self.remote_selected = None;
         self.list_base = client.shared().lock().unwrap().file_lists;
         client.list_files(self.path.clone());
     }
@@ -135,7 +151,11 @@ impl FilePanel {
             self.error = tr(lang, Key::ListingFailed).replacen("{}", "invalid file name", 1);
             return;
         }
-        let dir = PathBuf::from(self.download_dir.trim());
+        let dir = if self.local_dir.trim().is_empty() {
+            default_download_dir()
+        } else {
+            PathBuf::from(self.local_dir.trim())
+        };
         if let Err(e) = fs::create_dir_all(&dir) {
             self.error = fill(tr(lang, Key::TransferFailed), &e.to_string());
             return;
@@ -238,6 +258,8 @@ impl FilePanel {
     /// Drains replies even when another tab is visible, so a download or an
     /// upload keeps moving while the user looks at the terminal.
     pub fn poll(&mut self, client: &Client, lang: Lang) {
+        let mut reload_local = false;
+        let mut reload_remote = false;
         if self.upload.is_none() && !self.queued.is_empty() {
             let (local, remote) = self.queued.remove(0);
             self.local_path = local.display().to_string();
@@ -318,6 +340,7 @@ impl FilePanel {
                                     download.local.display()
                                 );
                                 self.download = None;
+                                reload_local = true;
                             } else {
                                 client.read_file(
                                     download.remote.clone(),
@@ -350,6 +373,7 @@ impl FilePanel {
                             self.status =
                                 format!("{}: {}", tr(lang, Key::TransferDone), upload.remote);
                             self.upload = None;
+                            reload_remote = true;
                         } else {
                             self.send_next_upload_chunk(client, lang);
                         }
@@ -357,198 +381,602 @@ impl FilePanel {
                 }
             }
         }
+        // Like WinSCP, the side that received a file shows it right away.
+        if reload_local {
+            self.reload_local();
+        }
+        if reload_remote && self.upload.is_none() && self.queued.is_empty() {
+            self.request_list(client);
+        }
     }
 
+    /// Lists the local pane's folder. An empty path lists the drives.
+    fn reload_local(&mut self) {
+        self.local_edit = self.local_dir.clone();
+        self.local_selected = None;
+        match list_local(&self.local_dir) {
+            Ok(entries) => {
+                self.local_entries = entries;
+                self.local_error.clear();
+            }
+            Err(error) => {
+                self.local_entries.clear();
+                self.local_error = error;
+            }
+        }
+    }
+
+    fn enter_local(&mut self, path: &str) {
+        self.local_dir = path.trim().to_string();
+        self.reload_local();
+    }
+
+    fn local_up(&mut self) {
+        let parent = Path::new(&self.local_dir)
+            .parent()
+            .filter(|p| !p.as_os_str().is_empty())
+            .map(|p| p.display().to_string())
+            .unwrap_or_default();
+        self.enter_local(&parent);
+    }
+
+    /// Sends the selected local file into the folder open on the right.
+    fn upload_selected(&mut self, client: &Client, lang: Lang) {
+        let Some(entry) = self
+            .local_selected
+            .and_then(|index| self.local_entries.get(index))
+            .filter(|entry| !entry.is_dir)
+            .cloned()
+        else {
+            return;
+        };
+        if self.path.trim().is_empty() {
+            self.error = fill(
+                tr(lang, Key::TransferFailed),
+                tr(lang, Key::OpenRemoteFolder),
+            );
+            return;
+        }
+        self.queued.push((
+            PathBuf::from(&entry.path),
+            join_host_path(&self.path, &entry.name),
+        ));
+        self.poll(client, lang);
+    }
+
+    fn download_selected(&mut self, client: &Client, lang: Lang) {
+        let Some(entry) = self
+            .remote_selected
+            .and_then(|index| self.entries.get(index))
+            .filter(|entry| !entry.is_dir)
+            .cloned()
+        else {
+            return;
+        };
+        self.start_download(client, &entry, lang);
+    }
+
+    /// WinSCP layout: this PC on the left, the remote PC on the right, a
+    /// transfer bar at the bottom. Double-click opens a folder or sends a file
+    /// to the other side.
     pub fn ui(&mut self, ui: &mut egui::Ui, client: &Client, lang: Lang) {
         if !self.list_requested {
             self.request_list(client);
+            self.reload_local();
         }
 
-        ui.horizontal(|ui| {
-            ui.heading(tr(lang, Key::HostFiles));
-            ui.with_layout(egui::Layout::right_to_left(egui::Align::Center), |ui| {
-                if ui.button(tr(lang, Key::Refresh)).clicked() {
-                    self.request_list(client);
+        let local_file = self
+            .local_selected
+            .and_then(|i| self.local_entries.get(i))
+            .is_some_and(|e| !e.is_dir);
+        let remote_file = self
+            .remote_selected
+            .and_then(|i| self.entries.get(i))
+            .is_some_and(|e| !e.is_dir);
+
+        // Room for the status bar under the panes.
+        let list_height = (ui.available_height() - 118.0).max(160.0);
+        let mut action: Option<PaneAction> = None;
+
+        ui.columns(2, |columns| {
+            // ---- Local (left) ----
+            let ui = &mut columns[0];
+            pane_title(ui, tr(lang, Key::LocalPane), &computer_label());
+            ui.horizontal(|ui| {
+                if paint_icon(ui, IconKind::Up)
+                    .on_hover_text(tr(lang, Key::Up))
+                    .clicked()
+                {
+                    action = Some(PaneAction::LocalUp);
                 }
-                let up_label = ui.add(
-                    egui::Button::new(RichText::new(tr(lang, Key::Up)).color(TEXT))
-                        .frame(false),
+                if ui
+                    .small_button(tr(lang, Key::Refresh))
+                    .on_hover_text(tr(lang, Key::Refresh))
+                    .clicked()
+                {
+                    action = Some(PaneAction::LocalRefresh);
+                }
+                let send = ui
+                    .add_enabled(
+                        local_file && self.upload.is_none(),
+                        egui::Button::new(format!("{} »", tr(lang, Key::Upload))),
+                    )
+                    .on_hover_text(tr(lang, Key::UploadHint));
+                if send.clicked() {
+                    action = Some(PaneAction::Upload);
+                }
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.local_edit)
+                        .desired_width(ui.available_width()),
                 );
-                let up_icon = paint_icon(ui, IconKind::Up);
-                if up_label.clicked() || up_icon.clicked() {
-                    self.go_up(client);
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    action = Some(PaneAction::LocalGo);
                 }
             });
-        });
-        ui.add_space(6.0);
+            if !self.local_error.is_empty() {
+                ui.label(RichText::new(&self.local_error).size(12.0).color(RED));
+            }
+            let has_parent = !self.local_dir.is_empty();
+            match file_table(
+                ui,
+                "local-files",
+                &self.local_entries,
+                &mut self.local_selected,
+                has_parent,
+                list_height,
+                lang,
+            ) {
+                Some(Row::Parent) => action = Some(PaneAction::LocalUp),
+                Some(Row::Open(index)) => {
+                    if let Some(entry) = self.local_entries.get(index) {
+                        action = Some(if entry.is_dir {
+                            PaneAction::LocalEnter(entry.path.clone())
+                        } else {
+                            PaneAction::Upload
+                        });
+                    }
+                }
+                None => {}
+            }
 
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr(lang, Key::HostPath))
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            let response = ui.add_sized(
-                [ui.available_width() - 70.0, 24.0],
-                egui::TextEdit::singleline(&mut self.path_edit),
-            );
-            if ui.button("Go").clicked()
-                || (response.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)))
-            {
-                let path = self.path_edit.clone();
-                self.enter(client, &path);
+            // ---- Remote (right) ----
+            let ui = &mut columns[1];
+            pane_title(ui, tr(lang, Key::RemotePane), tr(lang, Key::HostFiles));
+            ui.horizontal(|ui| {
+                if paint_icon(ui, IconKind::Up)
+                    .on_hover_text(tr(lang, Key::Up))
+                    .clicked()
+                {
+                    action = Some(PaneAction::RemoteUp);
+                }
+                if ui
+                    .small_button(tr(lang, Key::Refresh))
+                    .on_hover_text(tr(lang, Key::Refresh))
+                    .clicked()
+                {
+                    action = Some(PaneAction::RemoteRefresh);
+                }
+                let fetch = ui
+                    .add_enabled(
+                        remote_file && self.download.is_none(),
+                        egui::Button::new(format!("« {}", tr(lang, Key::Download))),
+                    )
+                    .on_hover_text(tr(lang, Key::DownloadHint));
+                if fetch.clicked() {
+                    action = Some(PaneAction::Download);
+                }
+                let field = ui.add(
+                    egui::TextEdit::singleline(&mut self.path_edit)
+                        .desired_width(ui.available_width()),
+                );
+                if field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter)) {
+                    action = Some(PaneAction::RemoteGo);
+                }
+            });
+            if self.loading {
+                ui.label(
+                    RichText::new(tr(lang, Key::TransferWaiting))
+                        .size(12.0)
+                        .color(MUTED),
+                );
+            }
+            let has_parent = !self.path.is_empty();
+            match file_table(
+                ui,
+                "host-files",
+                &self.entries,
+                &mut self.remote_selected,
+                has_parent,
+                list_height,
+                lang,
+            ) {
+                Some(Row::Parent) => action = Some(PaneAction::RemoteUp),
+                Some(Row::Open(index)) => {
+                    if let Some(entry) = self.entries.get(index) {
+                        action = Some(if entry.is_dir {
+                            PaneAction::RemoteEnter(entry.path.clone())
+                        } else {
+                            PaneAction::Download
+                        });
+                    }
+                }
+                None => {}
             }
         });
 
-        if !self.error.is_empty() {
-            ui.label(RichText::new(&self.error).size(12.0).color(RED));
-        } else if !self.status.is_empty() {
-            ui.label(RichText::new(&self.status).size(12.0).color(GREEN));
-        }
-        if self.loading {
-            ui.label(
-                RichText::new(tr(lang, Key::TransferWaiting))
-                    .size(12.0)
-                    .color(MUTED),
-            );
+        match action {
+            Some(PaneAction::LocalUp) => self.local_up(),
+            Some(PaneAction::LocalRefresh) => self.reload_local(),
+            Some(PaneAction::LocalGo) => {
+                let path = self.local_edit.clone();
+                self.enter_local(&path);
+            }
+            Some(PaneAction::LocalEnter(path)) => self.enter_local(&path),
+            Some(PaneAction::RemoteUp) => self.go_up(client),
+            Some(PaneAction::RemoteRefresh) => self.request_list(client),
+            Some(PaneAction::RemoteGo) => {
+                let path = self.path_edit.clone();
+                self.enter(client, &path);
+            }
+            Some(PaneAction::RemoteEnter(path)) => self.enter(client, &path),
+            Some(PaneAction::Upload) => self.upload_selected(client, lang),
+            Some(PaneAction::Download) => self.download_selected(client, lang),
+            None => {}
         }
 
-        ui.add_space(6.0);
+        // ---- Transfer bar ----
+        ui.add_space(8.0);
         egui::Frame::new()
             .fill(Color32::from_rgb(15, 21, 36))
             .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 76)))
             .corner_radius(egui::CornerRadius::same(8))
-            .inner_margin(egui::Margin::same(6))
+            .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
                 ui.set_width(ui.available_width());
-                egui::ScrollArea::vertical()
-                    .id_salt("host-files")
-                    .max_height(300.0)
-                    .auto_shrink([false, false])
-                    .show(ui, |ui| {
-                        if self.entries.is_empty() && !self.loading {
-                            let hint = if self.path.is_empty() {
-                                tr(lang, Key::SelectDrive)
-                            } else {
-                                tr(lang, Key::EmptyFolder)
-                            };
-                            ui.label(RichText::new(hint).size(12.0).color(MUTED));
-                        }
-                        let mut enter = None;
-                        let mut download = None;
-                        for entry in &self.entries {
-                            ui.horizontal(|ui| {
-                                if entry.is_dir {
-                                    let kind = if is_drive_root(entry) {
-                                        IconKind::Drive
-                                    } else {
-                                        IconKind::Folder
-                                    };
-                                    let icon = paint_icon(ui, kind);
-                                    let name = ui.add(
-                                        egui::Button::new(
-                                            RichText::new(&entry.name).color(TEXT),
-                                        )
-                                        .frame(false),
-                                    );
-                                    if icon.clicked() || name.clicked() {
-                                        enter = Some(entry.path.clone());
-                                    }
-                                    ui.label(
-                                        RichText::new(tr(lang, Key::Folder))
-                                            .size(11.0)
-                                            .color(MUTED),
-                                    );
-                                } else {
-                                    paint_icon(ui, IconKind::File);
-                                    ui.label(RichText::new(&entry.name).size(13.0).color(TEXT));
-                                    ui.with_layout(
-                                        egui::Layout::right_to_left(egui::Align::Center),
-                                        |ui| {
-                                            if ui
-                                                .add_enabled(
-                                                    self.download.is_none(),
-                                                    egui::Button::new(tr(lang, Key::Download)),
-                                                )
-                                                .clicked()
-                                            {
-                                                download = Some(entry.clone());
-                                            }
-                                            ui.label(
-                                                RichText::new(format_size(entry.size))
-                                                    .size(11.0)
-                                                    .color(MUTED),
-                                            );
-                                        },
-                                    );
-                                }
-                            });
-                        }
-                        if let Some(path) = enter {
-                            self.enter(client, &path);
-                        }
-                        if let Some(entry) = download {
-                            self.start_download(client, &entry, lang);
-                        }
+                let progress = self
+                    .download
+                    .as_ref()
+                    .map(|d| {
+                        (
+                            tr(lang, Key::Download),
+                            d.remote.as_str(),
+                            d.offset,
+                            d.total,
+                        )
+                    })
+                    .or_else(|| {
+                        self.upload
+                            .as_ref()
+                            .map(|u| (tr(lang, Key::Upload), u.remote.as_str(), u.offset, u.total))
                     });
+                match progress {
+                    Some((verb, name, done, total)) => {
+                        let file = name.rsplit(['\\', '/']).next().unwrap_or(name);
+                        ui.label(
+                            RichText::new(format!(
+                                "{verb}: {file}  ({} / {})",
+                                format_size(done),
+                                format_size(total)
+                            ))
+                            .size(12.0)
+                            .color(TEXT),
+                        );
+                        let fraction = if total == 0 {
+                            0.0
+                        } else {
+                            done as f32 / total as f32
+                        };
+                        ui.add(egui::ProgressBar::new(fraction).show_percentage());
+                    }
+                    None if !self.error.is_empty() => {
+                        ui.label(RichText::new(&self.error).size(12.0).color(RED));
+                    }
+                    None if !self.status.is_empty() => {
+                        ui.label(RichText::new(&self.status).size(12.0).color(GREEN));
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new(tr(lang, Key::DropFile))
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    }
+                }
+                if !self.queued.is_empty() {
+                    ui.label(
+                        RichText::new(fill(
+                            tr(lang, Key::QueuedFiles),
+                            &self.queued.len().to_string(),
+                        ))
+                        .size(11.0)
+                        .color(MUTED),
+                    );
+                }
             });
-
-        ui.add_space(10.0);
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr(lang, Key::DownloadFolder))
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            ui.add_sized(
-                [ui.available_width(), 24.0],
-                egui::TextEdit::singleline(&mut self.download_dir),
-            );
-        });
-
-        ui.add_space(12.0);
-        ui.separator();
-        ui.add_space(6.0);
-        ui.heading(tr(lang, Key::UploadHeading));
-        ui.label(
-            RichText::new(tr(lang, Key::DropFile))
-                .size(12.0)
-                .color(MUTED),
-        );
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr(lang, Key::LocalFile))
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            ui.add_sized(
-                [ui.available_width(), 24.0],
-                egui::TextEdit::singleline(&mut self.local_path),
-            );
-        });
-        ui.horizontal(|ui| {
-            ui.label(
-                RichText::new(tr(lang, Key::RemoteFile))
-                    .size(12.0)
-                    .color(MUTED),
-            );
-            ui.add_sized(
-                [ui.available_width() - 86.0, 24.0],
-                egui::TextEdit::singleline(&mut self.remote_path),
-            );
-            if ui
-                .add_enabled(
-                    self.upload.is_none(),
-                    egui::Button::new(tr(lang, Key::Upload)),
-                )
-                .clicked()
-            {
-                self.start_upload(client, lang);
-            }
-        });
 
         ui.ctx().request_repaint_after(Duration::from_millis(80));
     }
+}
+
+enum PaneAction {
+    LocalUp,
+    LocalRefresh,
+    LocalGo,
+    LocalEnter(String),
+    RemoteUp,
+    RemoteRefresh,
+    RemoteGo,
+    RemoteEnter(String),
+    Upload,
+    Download,
+}
+
+/// What a double-click asked for in a file table.
+enum Row {
+    Parent,
+    Open(usize),
+}
+
+fn computer_label() -> String {
+    std::env::var("COMPUTERNAME").unwrap_or_default()
+}
+
+fn pane_title(ui: &mut egui::Ui, title: &str, detail: &str) {
+    ui.horizontal(|ui| {
+        ui.label(RichText::new(title).size(14.0).strong().color(TEXT));
+        ui.label(RichText::new(detail).size(12.0).color(MUTED));
+    });
+}
+
+const ROW_HEIGHT: f32 = 22.0;
+const SIZE_COL: f32 = 78.0;
+const DATE_COL: f32 = 118.0;
+
+/// A WinSCP-like table: Name, Size, Changed. Click selects, double-click opens.
+fn file_table(
+    ui: &mut egui::Ui,
+    id: &str,
+    entries: &[FileEntry],
+    selected: &mut Option<usize>,
+    has_parent: bool,
+    height: f32,
+    lang: Lang,
+) -> Option<Row> {
+    let mut result = None;
+    egui::Frame::new()
+        .fill(Color32::from_rgb(15, 21, 36))
+        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 76)))
+        .corner_radius(egui::CornerRadius::same(8))
+        .inner_margin(egui::Margin::same(4))
+        .show(ui, |ui| {
+            ui.set_width(ui.available_width());
+            // Column headers.
+            let (header, _) = ui
+                .allocate_exact_size(egui::vec2(ui.available_width(), 20.0), egui::Sense::hover());
+            let (name_x, size_right, date_x) = columns_of(header);
+            let painter = ui.painter();
+            let font = egui::FontId::proportional(11.0);
+            painter.text(
+                egui::pos2(name_x, header.center().y),
+                egui::Align2::LEFT_CENTER,
+                tr(lang, Key::NameColumn),
+                font.clone(),
+                MUTED,
+            );
+            painter.text(
+                egui::pos2(size_right, header.center().y),
+                egui::Align2::RIGHT_CENTER,
+                tr(lang, Key::SizeColumn),
+                font.clone(),
+                MUTED,
+            );
+            painter.text(
+                egui::pos2(date_x, header.center().y),
+                egui::Align2::LEFT_CENTER,
+                tr(lang, Key::ChangedColumn),
+                font,
+                MUTED,
+            );
+            painter.hline(
+                header.x_range(),
+                header.bottom(),
+                egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 76)),
+            );
+
+            egui::ScrollArea::vertical()
+                .id_salt(id)
+                .max_height(height)
+                .min_scrolled_height(height)
+                .auto_shrink([false, false])
+                .show(ui, |ui| {
+                    if has_parent {
+                        let response = table_row(ui, IconKind::Up, "..", "", "", false);
+                        if response.double_clicked() {
+                            result = Some(Row::Parent);
+                        }
+                    }
+                    for (index, entry) in entries.iter().enumerate() {
+                        let kind = if !entry.is_dir {
+                            IconKind::File
+                        } else if is_drive_root(entry) {
+                            IconKind::Drive
+                        } else {
+                            IconKind::Folder
+                        };
+                        let size = if entry.is_dir {
+                            String::new()
+                        } else {
+                            format_size(entry.size)
+                        };
+                        let response = table_row(
+                            ui,
+                            kind,
+                            &entry.name,
+                            &size,
+                            &format_mtime(entry.mtime),
+                            *selected == Some(index),
+                        );
+                        if response.clicked() {
+                            *selected = Some(index);
+                        }
+                        if response.double_clicked() {
+                            *selected = Some(index);
+                            result = Some(Row::Open(index));
+                        }
+                    }
+                    if entries.is_empty() && !has_parent {
+                        ui.label(
+                            RichText::new(tr(lang, Key::SelectDrive))
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    }
+                });
+        });
+    result
+}
+
+/// x positions for the name start, the size column's right edge and the date start.
+fn columns_of(rect: egui::Rect) -> (f32, f32, f32) {
+    let date_x = rect.right() - DATE_COL;
+    let size_right = date_x - 14.0;
+    (rect.left() + 26.0, size_right, date_x)
+}
+
+fn table_row(
+    ui: &mut egui::Ui,
+    kind: IconKind,
+    name: &str,
+    size: &str,
+    date: &str,
+    selected: bool,
+) -> egui::Response {
+    let (rect, response) = ui.allocate_exact_size(
+        egui::vec2(ui.available_width(), ROW_HEIGHT),
+        egui::Sense::click(),
+    );
+    if ui.is_rect_visible(rect) {
+        let painter = ui.painter();
+        if selected {
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(4),
+                Color32::from_rgb(44, 70, 128),
+            );
+        } else if response.hovered() {
+            painter.rect_filled(
+                rect,
+                egui::CornerRadius::same(4),
+                Color32::from_rgb(28, 37, 60),
+            );
+        }
+        let icon = egui::Rect::from_center_size(
+            egui::pos2(rect.left() + 13.0, rect.center().y),
+            egui::vec2(16.0, 16.0),
+        );
+        draw_icon(painter, icon, kind);
+        let (name_x, size_right, date_x) = columns_of(rect);
+        let font = egui::FontId::proportional(13.0);
+        let name_clip = egui::Rect::from_min_max(
+            egui::pos2(name_x, rect.top()),
+            egui::pos2(size_right - SIZE_COL, rect.bottom()),
+        );
+        painter.with_clip_rect(name_clip).text(
+            egui::pos2(name_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            name,
+            font,
+            TEXT,
+        );
+        let small = egui::FontId::proportional(11.5);
+        painter.text(
+            egui::pos2(size_right, rect.center().y),
+            egui::Align2::RIGHT_CENTER,
+            size,
+            small.clone(),
+            MUTED,
+        );
+        painter.text(
+            egui::pos2(date_x, rect.center().y),
+            egui::Align2::LEFT_CENTER,
+            date,
+            small,
+            MUTED,
+        );
+    }
+    response
+}
+
+/// Lists a folder of this PC the same way the host lists its own: folders
+/// first, then files, by name. An empty path lists the drives.
+fn list_local(dir: &str) -> Result<Vec<FileEntry>, String> {
+    let dir = dir.trim();
+    if dir.is_empty() {
+        let mut drives = Vec::new();
+        for letter in b'A'..=b'Z' {
+            let root = format!("{}:\\", letter as char);
+            if Path::new(&root).exists() {
+                drives.push(FileEntry {
+                    name: format!("{}:", letter as char),
+                    path: root,
+                    is_dir: true,
+                    size: 0,
+                    mtime: 0,
+                });
+            }
+        }
+        return Ok(drives);
+    }
+    // "C:" alone means the current folder of that drive; the root is meant.
+    let dir = if dir.len() == 2 && dir.ends_with(':') {
+        format!("{dir}\\")
+    } else {
+        dir.to_string()
+    };
+    let read = fs::read_dir(&dir).map_err(|e| e.to_string())?;
+    let mut entries: Vec<FileEntry> = read
+        .filter_map(Result::ok)
+        .filter_map(|entry| {
+            let meta = entry.metadata().ok()?;
+            let name = entry.file_name().to_string_lossy().to_string();
+            if name.starts_with('$') {
+                return None;
+            }
+            let mtime = meta
+                .modified()
+                .ok()
+                .and_then(|t| t.duration_since(std::time::UNIX_EPOCH).ok())
+                .map(|d| d.as_secs())
+                .unwrap_or(0);
+            Some(FileEntry {
+                name,
+                path: entry.path().display().to_string(),
+                is_dir: meta.is_dir(),
+                size: if meta.is_dir() { 0 } else { meta.len() },
+                mtime,
+            })
+        })
+        .collect();
+    entries.sort_by(|a, b| {
+        b.is_dir
+            .cmp(&a.is_dir)
+            .then_with(|| a.name.to_lowercase().cmp(&b.name.to_lowercase()))
+    });
+    Ok(entries)
+}
+
+/// Unix seconds as local "YYYY-MM-DD HH:MM", blank when unknown.
+fn format_mtime(secs: u64) -> String {
+    if secs == 0 {
+        return String::new();
+    }
+    chrono::DateTime::from_timestamp(secs as i64, 0)
+        .map(|utc| {
+            utc.with_timezone(&chrono::Local)
+                .format("%Y-%m-%d %H:%M")
+                .to_string()
+        })
+        .unwrap_or_default()
 }
 
 #[derive(Clone, Copy, PartialEq, Eq)]
@@ -571,7 +999,16 @@ fn is_drive_root(entry: &FileEntry) -> bool {
 fn paint_icon(ui: &mut egui::Ui, kind: IconKind) -> egui::Response {
     let (rect, response) = ui.allocate_exact_size(egui::vec2(16.0, 16.0), egui::Sense::click());
     if ui.is_rect_visible(rect) {
-        let painter = ui.painter();
+        draw_icon(ui.painter(), rect, kind);
+    }
+    if response.hovered() {
+        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
+    }
+    response
+}
+
+fn draw_icon(painter: &egui::Painter, rect: egui::Rect, kind: IconKind) {
+    {
         match kind {
             IconKind::Folder => {
                 let body_color = Color32::from_rgb(240, 184, 66);
@@ -670,10 +1107,6 @@ fn paint_icon(ui: &mut egui::Ui, kind: IconKind) -> egui::Response {
             }
         }
     }
-    if response.hovered() {
-        ui.ctx().set_cursor_icon(egui::CursorIcon::PointingHand);
-    }
-    response
 }
 
 fn default_download_dir() -> PathBuf {

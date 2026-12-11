@@ -37,15 +37,9 @@ fn open_in(root: HKEY, write: bool) -> Result<Key> {
         KEY_READ
     };
     unsafe {
-        RegOpenKeyExW(
-            root,
-            &HSTRING::from(RUN_KEY),
-            Some(0),
-            access,
-            &mut key,
-        )
-        .ok()
-        .context("cannot open the Run key")?;
+        RegOpenKeyExW(root, &HSTRING::from(RUN_KEY), Some(0), access, &mut key)
+            .ok()
+            .context("cannot open the Run key")?;
     }
     Ok(Key(key))
 }

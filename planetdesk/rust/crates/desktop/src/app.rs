@@ -194,7 +194,13 @@ impl PlanetDeskApp {
             let address = address.trim().to_string();
             if !address.is_empty() {
                 let name = std::env::var("PLANETDESK_DESKTOP_DEVICE").unwrap_or_default();
-                app.session = Some(SessionView::start(
+                // PLANETDESK_DESKTOP_TAB=files opens the file panel for UI checks.
+                let tab = match std::env::var("PLANETDESK_DESKTOP_TAB").as_deref() {
+                    Ok("files") => ToolTab::Files,
+                    Ok("terminal") => ToolTab::Terminal,
+                    _ => ToolTab::Desktop,
+                };
+                app.session = Some(SessionView::start_tool(
                     if name.trim().is_empty() {
                         address.clone()
                     } else {
@@ -202,6 +208,8 @@ impl PlanetDeskApp {
                     },
                     address,
                     auth_token().as_deref(),
+                    None,
+                    tab,
                 ));
                 app.page = Page::Session;
             }
@@ -434,6 +442,14 @@ impl PlanetDeskApp {
             // This PC answers discovery too (loopback and its LAN IP); it has
             // its own page and must not be offered as a remote device.
             .filter(|host| !host.address.starts_with("127.") && !is_me(&host.name))
+            // The list is the account's PCs only: discovery just supplies a
+            // faster local route to one of them, never a stranger's PC.
+            .filter(|host| {
+                self.account_devices.iter().any(|device| {
+                    (!device.address.is_empty() && device.address == host.address)
+                        || device.name.eq_ignore_ascii_case(&host.name)
+                })
+            })
             .map(|host| DeviceCard {
                 id: host.id.clone(),
                 name: host.name.clone(),
@@ -561,16 +577,10 @@ impl PlanetDeskApp {
         ui.horizontal(|ui| {
             ui.heading(tr(self.lang, Key::Devices));
             ui.with_layout(Layout::right_to_left(Align::Center), |ui| {
-                let label = if self.scanning {
-                    tr(self.lang, Key::Scanning)
-                } else {
-                    tr(self.lang, Key::Refresh)
-                };
-                if ui
-                    .add_enabled(!self.scanning, egui::Button::new(label))
-                    .clicked()
-                {
-                    self.scan_lan();
+                // The account list is live over the relay; this just forces a
+                // fresh subscription instead of scanning the local network.
+                if ui.button(tr(self.lang, Key::Refresh)).clicked() {
+                    self.refresh_account();
                 }
             });
         });
@@ -591,28 +601,20 @@ impl PlanetDeskApp {
             }
         }
 
-        ui.add_space(16.0);
-        section(ui, tr(self.lang, Key::YourAccount));
-        match &self.signed_in_email {
-            Some(email) => {
-                ui.label(
-                    RichText::new(fill(tr(self.lang, Key::SignedInAs), email))
-                        .size(12.0)
-                        .color(MUTED),
-                );
-            }
-            None => {
-                hint(ui, tr(self.lang, Key::NotSignedIn));
-                if ui
-                    .add(egui::Button::new(tr(self.lang, Key::SignInGoogle)))
-                    .clicked()
-                {
-                    self.sign_in();
-                }
-            }
-        }
+        ui.add_space(20.0);
+        section(ui, tr(self.lang, Key::GetAndroidApp));
+        ui.horizontal(|ui| {
+            play_store_qr(ui, 132.0);
+            ui.add_space(12.0);
+            ui.vertical(|ui| {
+                ui.add_space(8.0);
+                hint(ui, tr(self.lang, Key::GetAndroidAppHint));
+            });
+        });
+
+        // Sign-in lives in the header; only a failure is worth repeating here.
         if let Some(error) = &self.account_error {
-            ui.add_space(6.0);
+            ui.add_space(16.0);
             ui.label(
                 RichText::new(fill(tr(self.lang, Key::AccountError), error))
                     .size(12.0)
@@ -650,8 +652,8 @@ impl PlanetDeskApp {
                                     .desired_width(180.0)
                                     .hint_text(card.name.as_str()),
                             );
-                            let enter = field.lost_focus()
-                                && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                            let enter =
+                                field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                             if enter || ui.button(tr(self.lang, Key::Save)).clicked() {
                                 commit = Some(Some(text.trim().to_string()));
                             } else if ui.button(tr(self.lang, Key::Cancel)).clicked() {
@@ -806,8 +808,7 @@ impl PlanetDeskApp {
                         .name_input
                         .as_deref()
                         .is_some_and(|text| text.trim() != status.host_name);
-                    let enter =
-                        field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
+                    let enter = field.lost_focus() && ui.input(|i| i.key_pressed(egui::Key::Enter));
                     if ui
                         .add_enabled(
                             dirty && !self.local.busy,
@@ -1172,7 +1173,11 @@ impl eframe::App for PlanetDeskApp {
         egui::CentralPanel::default()
             .frame(
                 egui::Frame::new()
-                    .fill(if fullscreen { egui::Color32::BLACK } else { BACKGROUND })
+                    .fill(if fullscreen {
+                        egui::Color32::BLACK
+                    } else {
+                        BACKGROUND
+                    })
                     .inner_margin(Margin::same(if fullscreen {
                         0
                     } else if session_page {
@@ -1225,7 +1230,13 @@ impl eframe::App for PlanetDeskApp {
         // purpose: without input egui would otherwise sleep and never reach the
         // close command.
         if self.smoke {
-            if self.started.elapsed() > Duration::from_millis(1500) {
+            // PLANETDESK_DESKTOP_SMOKE=<ms> keeps the window up longer for screenshots.
+            let keep = std::env::var("PLANETDESK_DESKTOP_SMOKE")
+                .ok()
+                .and_then(|v| v.parse::<u64>().ok())
+                .filter(|ms| *ms > 1)
+                .unwrap_or(1500);
+            if self.started.elapsed() > Duration::from_millis(keep) {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Close);
             } else {
                 ctx.request_repaint_after(Duration::from_millis(100));
@@ -1256,6 +1267,36 @@ fn nav_button(ui: &mut egui::Ui, lang: Lang, key: Key, page: &mut Page, target: 
 fn section(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(11.0).color(MUTED).strong());
     ui.add_space(2.0);
+}
+
+/// Google Play page of the Android app (package `com.hopollo.planetdesk`).
+const PLAY_STORE_URL: &str = "https://play.google.com/store/apps/details?id=com.hopollo.planetdesk";
+
+/// Draws the Play Store link as a QR code: dark modules on a white quiet zone
+/// so phone cameras read it on the dark theme.
+fn play_store_qr(ui: &mut egui::Ui, size: f32) {
+    let (rect, _) = ui.allocate_exact_size(egui::vec2(size, size), egui::Sense::hover());
+    let Ok(code) = qrcode::QrCode::new(PLAY_STORE_URL) else {
+        return;
+    };
+    let width = code.width();
+    let quiet = 2;
+    let module = size / (width + 2 * quiet) as f32;
+    let painter = ui.painter();
+    painter.rect_filled(rect, CornerRadius::same(8), Color32::WHITE);
+    for y in 0..width {
+        for x in 0..width {
+            if code[(x, y)] == qrcode::Color::Dark {
+                let min =
+                    rect.min + egui::vec2((x + quiet) as f32 * module, (y + quiet) as f32 * module);
+                painter.rect_filled(
+                    egui::Rect::from_min_size(min, egui::vec2(module + 0.5, module + 0.5)),
+                    CornerRadius::ZERO,
+                    Color32::BLACK,
+                );
+            }
+        }
+    }
 }
 
 fn hint(ui: &mut egui::Ui, text: &str) {
@@ -1577,15 +1618,10 @@ mod tests {
         assert!(app.cards().is_empty());
     }
 
-    // A LAN card only reaches this network, so it must not hand the client a
-    // device id: the relay would dial a PC the card was never matched to.
     #[test]
-    fn lan_only_card_has_no_remote_credentials() {
+    fn pc_not_on_the_account_is_not_listed() {
         let mut app = app_for_test();
         app.lan_devices = vec![lan("Studio", "10.0.0.5:47820")];
-        let cards = app.cards();
-        let card = cards.first().unwrap();
-        assert!(card.id.is_empty());
-        assert!(remote_credentials(card).is_none());
+        assert!(app.cards().is_empty());
     }
 }

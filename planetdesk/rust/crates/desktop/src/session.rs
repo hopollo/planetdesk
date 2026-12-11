@@ -346,9 +346,7 @@ impl SessionView {
                     } else if run.error.is_none() && run.started.elapsed() > updater::TIMEOUT {
                         run.error = Some(tr(lang, Key::UpdateTimeout).to_string());
                     }
-                } else if snapshot.connected
-                    && same(&snapshot.host_version, &run.plan.version)
-                {
+                } else if snapshot.connected && same(&snapshot.host_version, &run.plan.version) {
                     done = true;
                 } else if run.error.is_none() {
                     if run.started.elapsed() > updater::TIMEOUT {
@@ -417,7 +415,12 @@ impl SessionView {
         let mut choice: Option<bool> = None;
         egui::Modal::new(egui::Id::new("pd-update-prompt")).show(ctx, |ui| {
             ui.set_max_width(430.0);
-            ui.label(RichText::new(tr(lang, title)).size(17.0).strong().color(TEXT));
+            ui.label(
+                RichText::new(tr(lang, title))
+                    .size(17.0)
+                    .strong()
+                    .color(TEXT),
+            );
             ui.add_space(6.0);
             ui.label(RichText::new(fill(tr(lang, body), &plan.version)).color(TEXT));
             ui.add_space(12.0);
@@ -657,7 +660,12 @@ impl SessionView {
         }
 
         if snapshot.replaced {
-            self.overlay(ui, picture, lang, Some((Key::SessionTaken, tr(lang, Key::SessionTakenBody))));
+            self.overlay(
+                ui,
+                picture,
+                lang,
+                Some((Key::SessionTaken, tr(lang, Key::SessionTakenBody))),
+            );
         } else if let Some(error) = &snapshot.error {
             self.overlay(ui, picture, lang, Some((Key::SessionError, error)));
         } else if self.texture.is_none() {
@@ -683,7 +691,11 @@ impl SessionView {
             self.tip = None;
             return;
         }
-        let alpha = if age < SHOW { 1.0 } else { 1.0 - (age - SHOW) / FADE };
+        let alpha = if age < SHOW {
+            1.0
+        } else {
+            1.0 - (age - SHOW) / FADE
+        };
         let ctx = ui.ctx().clone();
         let screen = ctx.screen_rect();
         egui::Area::new(egui::Id::new("pd-fullscreen-tip"))
@@ -723,10 +735,17 @@ impl SessionView {
             .show(&ctx, |ui| {
                 egui::Frame::popup(ui.style()).show(ui, |ui| {
                     ui.horizontal(|ui| {
-                        if ui.button(format!("✕ {}", tr(lang, Key::SessionFullscreen))).clicked() {
+                        if ui
+                            .button(format!("✕ {}", tr(lang, Key::SessionFullscreen)))
+                            .clicked()
+                        {
                             self.set_fullscreen(&ctx, false);
                         }
-                        if ui.button("🎮").on_hover_text(tr(lang, Key::SessionGameMode)).clicked() {
+                        if ui
+                            .button("🎮")
+                            .on_hover_text(tr(lang, Key::SessionGameMode))
+                            .clicked()
+                        {
                             self.set_game(&ctx, true);
                         }
                     });
@@ -774,12 +793,13 @@ impl SessionView {
             ui.with_layout(Layout::top_down(Align::Center), |ui| {
                 ui.add_space((inner.height() * 0.5 - 40.0).max(0.0));
                 if let Some((title, error)) = error {
-                    ui.label(
-                        RichText::new(tr(lang, title))
-                            .size(14.0)
-                            .strong()
-                            .color(if title == Key::SessionTaken { TEXT } else { RED }),
-                    );
+                    ui.label(RichText::new(tr(lang, title)).size(14.0).strong().color(
+                        if title == Key::SessionTaken {
+                            TEXT
+                        } else {
+                            RED
+                        },
+                    ));
                     ui.add_space(4.0);
                     ui.add(egui::Label::new(RichText::new(error).size(12.0).color(TEXT)).wrap());
                 } else {

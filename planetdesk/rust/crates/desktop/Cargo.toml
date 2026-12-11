@@ -27,6 +27,8 @@ wgpu = { version = "25", default-features = false, features = ["dx12", "vulkan"]
 arboard = "3.7"
 cpal = "0.16"
 image = { version = "0.25", default-features = false, features = ["png"] }
+qrcode = { version = "0.14", default-features = false }
+chrono = "0.4"
 
 [target.'cfg(windows)'.dependencies]
 windows = { workspace = true, features = [

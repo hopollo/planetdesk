@@ -129,7 +129,11 @@ impl Player {
             planetdesk_client::set_audio_sink(None);
             return None;
         }
-        info!(rate = out_rate, channels = out_channels, "remote audio playback ready");
+        info!(
+            rate = out_rate,
+            channels = out_channels,
+            "remote audio playback ready"
+        );
         Some(Self { _stream: stream })
     }
 }
@@ -194,7 +198,13 @@ mod tests {
     use super::*;
 
     fn fifo(rate: u32, ch: u16) -> Fifo {
-        Fifo { samples: VecDeque::new(), out_rate: rate, out_channels: ch, phase: 0.0, primed: false }
+        Fifo {
+            samples: VecDeque::new(),
+            out_rate: rate,
+            out_channels: ch,
+            phase: 0.0,
+            primed: false,
+        }
     }
 
     #[test]

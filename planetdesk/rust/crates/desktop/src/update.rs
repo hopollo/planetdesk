@@ -229,21 +229,24 @@ fn run_local(plan: &Plan, control: &ControlHandle, shared: &SharedHandle) -> Res
     if !shared_paths::path_within(&dir, &target) {
         return Err("the announced version cannot name an installer".into());
     }
-    let mut file = std::fs::File::create(&target).map_err(|e| format!("cannot create {target:?}: {e}"))?;
+    let mut file =
+        std::fs::File::create(&target).map_err(|e| format!("cannot create {target:?}: {e}"))?;
     let bytes = control
         .downloader()
         .fetch(&offer.path, offer.size.max(1), |chunk| {
             file.write_all(chunk).map_err(anyhow::Error::from)
         })
         .map_err(|e| format!("download failed: {e}"))?;
-    file.flush().map_err(|e| format!("cannot flush the installer: {e}"))?;
+    file.flush()
+        .map_err(|e| format!("cannot flush the installer: {e}"))?;
     if offer.size != 0 && bytes != offer.size {
         return Err(format!(
             "the installer is {bytes} bytes, the remote PC announced {}",
             offer.size
         ));
     }
-    let actual = shared_paths::sha256_file(&target).map_err(|e| format!("cannot hash installer: {e}"))?;
+    let actual =
+        shared_paths::sha256_file(&target).map_err(|e| format!("cannot hash installer: {e}"))?;
     if actual != offer.sha256 {
         return Err("the downloaded installer does not match its hash".into());
     }
@@ -267,7 +270,8 @@ fn run_host(
         .local_setup
         .as_ref()
         .ok_or_else(|| "this build has no cached installer to send".to_string())?;
-    let hash = shared_paths::sha256_file(setup).map_err(|e| format!("cannot hash {setup:?}: {e}"))?;
+    let hash =
+        shared_paths::sha256_file(setup).map_err(|e| format!("cannot hash {setup:?}: {e}"))?;
     let host_path = shared_paths::default_host_update_dir()
         .join(setup_file_name(&plan.version))
         .display()
@@ -277,11 +281,18 @@ fn run_host(
     let mut offset = 0u64;
     let mut buffer = vec![0u8; 256 * 1024];
     loop {
-        let read = file.read(&mut buffer).map_err(|e| format!("cannot read the installer: {e}"))?;
+        let read = file
+            .read(&mut buffer)
+            .map_err(|e| format!("cannot read the installer: {e}"))?;
         if read == 0 {
             break;
         }
-        if !control.write_file(host_path.clone(), offset, buffer[..read].to_vec(), offset == 0) {
+        if !control.write_file(
+            host_path.clone(),
+            offset,
+            buffer[..read].to_vec(),
+            offset == 0,
+        ) {
             return Err("the session closed while sending the installer".into());
         }
         offset += read as u64;
@@ -329,16 +340,7 @@ pub fn launch_installer(path: &Path, relaunch: bool) -> Result<(), String> {
         } else {
             PCWSTR(directory.as_ptr())
         };
-        let result = unsafe {
-            ShellExecuteW(
-                None,
-                w!("runas"),
-                &file,
-                &params,
-                workdir,
-                SW_HIDE,
-            )
-        };
+        let result = unsafe { ShellExecuteW(None, w!("runas"), &file, &params, workdir, SW_HIDE) };
         // ShellExecute returns a value above 32 on success, an error code below.
         let code = result.0 as usize;
         if code > 32 {

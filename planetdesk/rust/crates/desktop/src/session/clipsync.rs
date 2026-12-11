@@ -22,7 +22,9 @@ impl ClipSync {
         if self.clipboard.is_none() {
             self.clipboard = arboard::Clipboard::new().ok();
         }
-        let Some(clipboard) = self.clipboard.as_mut() else { return };
+        let Some(clipboard) = self.clipboard.as_mut() else {
+            return;
+        };
 
         // Host -> this PC.
         let remote = {
@@ -49,7 +51,9 @@ impl ClipSync {
             return;
         }
         self.next_poll = Some(now + POLL);
-        let Ok(text) = clipboard.get_text() else { return };
+        let Ok(text) = clipboard.get_text() else {
+            return;
+        };
         if text.is_empty() {
             return;
         }
