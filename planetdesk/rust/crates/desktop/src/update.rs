@@ -250,6 +250,9 @@ fn run_local(plan: &Plan, control: &ControlHandle, shared: &SharedHandle) -> Res
         .map_err(|e| format!("download failed: {e}"))?;
     file.flush()
         .map_err(|e| format!("cannot flush the installer: {e}"))?;
+    // Close it: Windows refuses to run a file this process still has open
+    // (ShellExecute error 26, sharing violation).
+    drop(file);
     if offer.size != 0 && bytes != offer.size {
         return Err(format!(
             "the installer is {bytes} bytes, the remote PC announced {}",
