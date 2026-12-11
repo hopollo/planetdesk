@@ -1,0 +1,73 @@
+name: iOS build
+
+# Compiles the Flutter app for iPhone on a free macOS runner. The output is
+# unsigned: it proves the app builds, it cannot be installed as is. Signing
+# and TestFlight need an Apple Developer account (see docs at the bottom).
+
+on:
+  workflow_dispatch:
+  push:
+    branches: [master, main]
+    paths:
+      - "planetdesk/app/**"
+      - "planetdesk/rust/**"
+      - ".github/workflows/ios.yml"
+
+jobs:
+  build:
+    runs-on: macos-latest
+    timeout-minutes: 60
+    env:
+      # rust/rust-toolchain.toml pins the Windows GNU toolchain for the host.
+      RUSTUP_TOOLCHAIN: stable
+    steps:
+      - uses: actions/checkout@v4
+
+      - name: Rust for iOS
+        run: |
+          rustup toolchain install stable --profile minimal
+          rustup target add aarch64-apple-ios --toolchain stable
+
+      - uses: Swatinem/rust-cache@v2
+        with:
+          workspaces: planetdesk/rust
+
+      - name: Build the Rust client as a static library
+        working-directory: planetdesk/rust
+        run: cargo build --release --target aarch64-apple-ios -p planetdesk-client --lib
+
+      - uses: subosito/flutter-action@v2
+        with:
+          channel: stable
+          cache: true
+
+      - name: Firebase settings
+        working-directory: planetdesk/app
+        env:
+          FIREBASE_ENV: ${{ secrets.FIREBASE_ENV }}
+        run: |
+          if [ -n "$FIREBASE_ENV" ]; then
+            printf '%s\n' "$FIREBASE_ENV" > firebase.env
+          else
+            echo "::warning::FIREBASE_ENV secret not set, building without sign-in settings"
+            printf 'PD_BUILD=ci\n' > firebase.env
+          fi
+
+      - name: Flutter build (unsigned)
+        working-directory: planetdesk/app
+        run: |
+          flutter pub get
+          flutter build ios --release --no-codesign --dart-define-from-file=firebase.env
+
+      - name: Package
+        working-directory: planetdesk/app/build/ios/iphoneos
+        run: |
+          mkdir Payload
+          cp -R Runner.app Payload/
+          zip -qr PlanetDesk-unsigned.ipa Payload
+
+      - uses: actions/upload-artifact@v4
+        with:
+          name: PlanetDesk-ios-unsigned
+          path: planetdesk/app/build/ios/iphoneos/PlanetDesk-unsigned.ipa
+          retention-days: 14

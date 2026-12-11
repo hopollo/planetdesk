@@ -6,7 +6,8 @@ license.workspace = true
 
 [lib]
 name = "planetdesk_client"
-crate-type = ["cdylib", "rlib"]
+# staticlib: iOS links the client into the app binary (no dylibs allowed).
+crate-type = ["cdylib", "staticlib", "rlib"]
 
 [[bin]]
 name = "pd-client-test"

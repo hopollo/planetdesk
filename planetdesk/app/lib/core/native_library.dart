@@ -1,4 +1,5 @@
 import 'dart:ffi';
+import 'dart:io' show Platform;
 
 import 'package:flutter/foundation.dart';
 
@@ -9,6 +10,10 @@ import 'package:flutter/foundation.dart';
 DynamicLibrary openNativeLibrary() {
   if (kIsWeb) {
     throw UnsupportedError('native library is not available on the web');
+  }
+  // iOS: the Rust client is a static library linked into the app binary.
+  if (Platform.isIOS) {
+    return DynamicLibrary.process();
   }
   const candidates = [
     'planetdesk_client.dll',
