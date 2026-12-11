@@ -171,6 +171,13 @@ fn main() -> Result<()> {
 
     if args.iter().any(|a| a == "--audio-probe") {
         let secs = args.iter().find_map(|a| a.parse::<u64>().ok()).unwrap_or(3);
+        // `--muted`: same probe with the speakers muted the way privacy does.
+        if args.iter().any(|a| a == "--muted") {
+            privacy::speakers::set_privacy(true);
+            let result = audio_probe(secs);
+            privacy::speakers::set_privacy(false);
+            return result;
+        }
         return audio_probe(secs);
     }
 

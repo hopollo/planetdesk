@@ -28,7 +28,15 @@ impl Drop for Shield {
 }
 
 /// Turns the privacy screen on or off. Idempotent.
+/// While it is on, the PC's speakers are muted too; the loopback capture still
+/// streams the sound to the controller. The previous mute state is restored.
 pub fn set_enabled(enabled: bool) -> Result<bool> {
+    let state = set_shield(enabled)?;
+    speakers::set_privacy(state);
+    Ok(state)
+}
+
+fn set_shield(enabled: bool) -> Result<bool> {
     let mut guard = SHIELD.lock().unwrap();
     if !enabled {
         *guard = None; // Drop closes the window and joins the thread.
@@ -249,6 +257,73 @@ mod imp {
             },
             WM_CREATE => LRESULT(0),
             _ => unsafe { DefWindowProcW(hwnd, msg, wparam, lparam) },
+        }
+    }
+}
+
+/// Speaker mute for the privacy screen. Endpoint mute is applied after the
+/// mix that WASAPI loopback reads, so the stream keeps its sound.
+pub mod speakers {
+    use std::sync::Mutex;
+
+    /// `Some(previous mute)` while privacy owns the mute.
+    static SAVED: Mutex<Option<bool>> = Mutex::new(None);
+
+    pub fn set_privacy(on: bool) {
+        let mut saved = SAVED.lock().unwrap();
+        if on && saved.is_none() {
+            match imp::set_mute(true) {
+                Ok(prev) => {
+                    *saved = Some(prev);
+                    tracing::info!("privacy: PC speakers muted");
+                }
+                Err(e) => tracing::warn!(error = %e, "privacy: cannot mute the speakers"),
+            }
+        } else if !on {
+            if let Some(prev) = saved.take() {
+                if let Err(e) = imp::set_mute(prev) {
+                    tracing::warn!(error = %e, "privacy: cannot restore the speakers");
+                }
+            }
+        }
+    }
+
+    #[cfg(windows)]
+    pub mod imp {
+        use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
+        use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+        use windows::Win32::System::Com::{
+            CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
+        };
+
+        /// Sets the default speakers' mute and returns the previous state.
+        /// Runs on its own thread so the caller's COM apartment does not matter.
+        pub fn set_mute(mute: bool) -> anyhow::Result<bool> {
+            std::thread::spawn(move || unsafe {
+                let init = CoInitializeEx(None, COINIT_MULTITHREADED);
+                let result = (|| -> anyhow::Result<bool> {
+                    let enumerator: IMMDeviceEnumerator =
+                        CoCreateInstance(&MMDeviceEnumerator, None, CLSCTX_ALL)?;
+                    let device = enumerator.GetDefaultAudioEndpoint(eRender, eConsole)?;
+                    let volume: IAudioEndpointVolume = device.Activate(CLSCTX_ALL, None)?;
+                    let prev = volume.GetMute()?.as_bool();
+                    volume.SetMute(mute, std::ptr::null())?;
+                    Ok(prev)
+                })();
+                if init.is_ok() {
+                    CoUninitialize();
+                }
+                result
+            })
+            .join()
+            .unwrap_or_else(|_| Err(anyhow::anyhow!("mute thread panicked")))
+        }
+    }
+
+    #[cfg(not(windows))]
+    pub mod imp {
+        pub fn set_mute(_mute: bool) -> anyhow::Result<bool> {
+            Ok(false)
         }
     }
 }
