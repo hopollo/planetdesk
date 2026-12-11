@@ -81,6 +81,9 @@ pub struct SessionView {
 }
 
 struct UpdateRun {
+    /// Set by the worker once the installer is uploaded and the host was told
+    /// to run it. Reconnecting before that drops the session mid-upload.
+    sent: std::sync::Arc<std::sync::atomic::AtomicBool>,
     plan: updater::Plan,
     started: std::time::Instant,
     last_attempt: Option<std::time::Instant>,
@@ -351,7 +354,11 @@ impl SessionView {
                 } else if run.error.is_none() {
                     if run.started.elapsed() > updater::TIMEOUT {
                         run.error = Some(tr(lang, Key::UpdateTimeout).to_string());
-                    } else if run
+                    } else if run.sent.load(std::sync::atomic::Ordering::SeqCst)
+                        // Queued is not delivered: the upload drains on this
+                        // session, so only reconnect once the host has dropped it.
+                        && !snapshot.connected
+                        && run
                         .last_attempt
                         .is_none_or(|t| t.elapsed() >= updater::RETRY)
                     {
@@ -451,8 +458,9 @@ impl SessionView {
         let control = self.client.control();
         let name = self.name.clone();
         let address = self.address.clone();
-        updater::start(plan.clone(), control, name, address);
+        let sent = updater::start(plan.clone(), control, name, address);
         self.update_run = Some(UpdateRun {
+            sent,
             plan,
             started: std::time::Instant::now(),
             last_attempt: None,
@@ -519,12 +527,22 @@ impl SessionView {
                 // Start the download and install again from the top.
                 self.begin_update(plan);
             } else {
-                if let Some(run) = self.update_run.as_mut() {
-                    run.error = None;
-                    run.started = std::time::Instant::now();
-                    run.last_attempt = None;
+                let sent = self
+                    .update_run
+                    .as_ref()
+                    .is_some_and(|run| run.sent.load(std::sync::atomic::Ordering::SeqCst));
+                if sent {
+                    // The host already has the installer: just wait for it again.
+                    if let Some(run) = self.update_run.as_mut() {
+                        run.error = None;
+                        run.started = std::time::Instant::now();
+                        run.last_attempt = None;
+                    }
+                    self.reconnect();
+                } else {
+                    // The upload itself failed: send it again on this session.
+                    self.begin_update(plan);
                 }
-                self.reconnect();
             }
         } else if cancel {
             updater::decline(&self.name, &plan);

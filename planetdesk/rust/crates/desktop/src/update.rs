@@ -196,7 +196,14 @@ pub fn read_resume() -> Option<Resume> {
 
 /// Runs the chosen direction off the UI thread. Progress and failures land in
 /// `Shared`, the same way every other background worker reports.
-pub fn start(plan: Plan, control: ControlHandle, name: String, address: String) {
+pub fn start(
+    plan: Plan,
+    control: ControlHandle,
+    name: String,
+    address: String,
+) -> std::sync::Arc<std::sync::atomic::AtomicBool> {
+    let sent = std::sync::Arc::new(std::sync::atomic::AtomicBool::new(false));
+    let flag = sent.clone();
     let shared = control.shared();
     let spawned = std::thread::Builder::new()
         .name("pd-update".into())
@@ -205,6 +212,9 @@ pub fn start(plan: Plan, control: ControlHandle, name: String, address: String) 
                 Direction::UpdateLocal => run_local(&plan, &control, &shared),
                 Direction::UpdateHost => run_host(&plan, &control, &shared, &name, &address),
             };
+            if result.is_ok() {
+                flag.store(true, std::sync::atomic::Ordering::SeqCst);
+            }
             if let Err(e) = result {
                 tracing::warn!(error = %e, "update failed");
                 if let Ok(mut s) = shared.lock() {
@@ -215,6 +225,7 @@ pub fn start(plan: Plan, control: ControlHandle, name: String, address: String) 
     if let Err(e) = spawned {
         tracing::warn!(error = %e, "cannot start the update worker");
     }
+    sent
 }
 
 fn run_local(plan: &Plan, control: &ControlHandle, shared: &SharedHandle) -> Result<(), String> {
