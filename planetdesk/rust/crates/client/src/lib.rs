@@ -19,6 +19,9 @@ mod desktop_hook;
 mod devices;
 #[cfg(windows)]
 mod mf_decode;
+mod mic;
+mod pads;
+mod recording;
 mod remote;
 pub use devices::DeviceList;
 pub use remote::Credentials as RemoteCredentials;
@@ -192,6 +195,12 @@ pub fn relay_address() -> Option<String> {
 /// How long a session that was streaming keeps retrying after the link drops.
 const RECONNECT_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
+/// A single attempt may spend at most this long opening a transport. Without
+/// it, one black-holed network (the old Wi-Fi route right after switching to
+/// mobile data) can stall inside a WebRTC/relay wait long enough to consume the
+/// whole reconnect window before the next attempt is even tried.
+const ATTEMPT_OPEN_TIMEOUT: std::time::Duration = std::time::Duration::from_secs(30);
+
 /// SHA-256 of the host's self-signed LAN certificate, taken from the device
 /// record the account relay published. A direct dial is only attempted with a
 /// pin: without one there is nothing to authenticate the peer against, so the
@@ -224,9 +233,82 @@ fn normalized(value: f32) -> Option<f32> {
 /// Errors a new attempt cannot fix: credentials, ownership, a newer session.
 fn is_retryable(text: &str) -> bool {
     let t = text.to_ascii_lowercase();
-    !["password required", "account", "replaced", "unauthorized", "forbidden", "refused this"]
-        .iter()
-        .any(|k| t.contains(k))
+    ![
+        "password required",
+        "account",
+        "replaced",
+        "unauthorized",
+        "forbidden",
+        "refused this",
+        // A stale sign-in token cannot be fixed by retrying with the same
+        // credentials: stop and let the app fetch a fresh one.
+        "token rejected",
+        "expired",
+        "firebase rejected",
+    ]
+    .iter()
+    .any(|k| t.contains(k))
+}
+
+/// Delay before the next reconnect attempt after `attempt` consecutive retries
+/// since the link was last up: 0.5s, 1s, 2s, then 4s.
+fn retry_delay(attempt: u32) -> std::time::Duration {
+    std::time::Duration::from_millis((500u64 << attempt.min(3)).min(4_000))
+}
+
+/// What the reconnect loop should do after one attempt ended.
+struct RetryPlan {
+    lost_since: Option<std::time::Instant>,
+    attempt: u32,
+    give_up: bool,
+}
+
+/// Decides whether to retry and how to update the outage window.
+///
+/// `streamed` means this attempt actually carried video. A recovered link
+/// that drops again later starts a fresh window, otherwise the two minutes
+/// were counted from the first drop and a later outage would give up early.
+fn plan_retry(
+    streamed: bool,
+    lost_since: Option<std::time::Instant>,
+    attempt: u32,
+    now: std::time::Instant,
+    error: &str,
+    replaced: bool,
+    updating: bool,
+) -> RetryPlan {
+    let (lost_since, attempt) = if streamed {
+        (Some(now), 0)
+    } else {
+        (lost_since, attempt)
+    };
+    let window_done = match lost_since {
+        // Never streamed: the first failure is real (wrong PC, offline,
+        // refused), report it.
+        None => true,
+        Some(since) => now.saturating_duration_since(since) > RECONNECT_WINDOW,
+    };
+    let give_up = window_done || !is_retryable(error) || replaced || updating;
+    RetryPlan {
+        lost_since,
+        attempt,
+        give_up,
+    }
+}
+
+/// Reconnect attempts reuse the credentials captured at session start, except
+/// for the sign-in token: Dart pushes a refreshed one with
+/// `pd_set_auth_token`, so read it again before every attempt.
+fn with_fresh_token(remote: Option<remote::Credentials>) -> Option<remote::Credentials> {
+    remote.map(|mut creds| {
+        if let Some(token) = crate::auth_token() {
+            let token = token.trim();
+            if !token.is_empty() {
+                creds.id_token = token.to_string();
+            }
+        }
+        creds
+    })
 }
 
 /// Turns an internal error into text safe to show to the user. Internal
@@ -239,7 +321,11 @@ pub fn public_error(text: &str) -> String {
         "password required"
     } else if t.contains("replaced") {
         "Another device took over this session (replaced)."
-    } else if t.contains("token rejected") || t.contains("expired") {
+    } else if t.contains("token rejected")
+        || t.contains("expired")
+        || t.contains("firebase rejected")
+        || t.contains("invalid_id_token")
+    {
         // The app fetches a fresh sign-in token and reconnects on this marker.
         "session expired"
     } else if t.contains("account") {
@@ -281,6 +367,21 @@ pub struct Shared {
     pub host_version: String,
     /// The host install carries `{app}\setup\PlanetDesk-Setup.exe`.
     pub can_self_update: bool,
+    /// Stable id for this client across reconnects, so a viewer promoted to
+    /// controller keeps the same session identity.
+    pub session_id: String,
+    /// The host admitted this connection as an additional view-only viewer.
+    pub view_only: bool,
+    /// Control was granted; the loop is reconnecting as the controller.
+    pub handed_over: bool,
+    /// A control request is waiting for the controller's answer.
+    pub control_pending: bool,
+    /// Pending inbound handover prompt from a viewer (0 = none).
+    pub control_request_id: u64,
+    /// Name of the viewer asking for control (empty = none).
+    pub control_request: String,
+    /// Result of the viewer's control request, shown once by the UI.
+    pub control_message: String,
     /// Newest update offer from the host, if any.
     pub update_offer: Option<UpdateOffer>,
     /// Problem from the upload/download side of an update, shown in the view.
@@ -312,6 +413,9 @@ pub struct Shared {
     pub file_writes: u64,
     /// Remote terminal tabs keyed by the id the controller chose.
     pub terminals: BTreeMap<u32, TerminalTab>,
+    /// Newest gamepad states, drained by the session's pad sender.
+    pub(crate) pads: pads::PadBook,
+    pub(crate) pad_wake: Arc<tokio::sync::Notify>,
 }
 
 /// A directory listing returned by the host.
@@ -365,6 +469,21 @@ pub struct TerminalTab {
 
 pub type SharedHandle = Arc<Mutex<Shared>>;
 
+fn new_session_id() -> String {
+    use std::sync::atomic::{AtomicU64, Ordering};
+    static COUNTER: AtomicU64 = AtomicU64::new(1);
+    let nanos = std::time::SystemTime::now()
+        .duration_since(std::time::UNIX_EPOCH)
+        .map(|d| d.as_nanos())
+        .unwrap_or(0);
+    format!(
+        "{:x}-{:x}-{:x}",
+        nanos,
+        std::process::id(),
+        COUNTER.fetch_add(1, Ordering::Relaxed)
+    )
+}
+
 /// Locks the client's shared state, recovering from a poisoned mutex.
 ///
 /// Every FFI entry point uses this. A panic on another thread that happened to
@@ -395,6 +514,10 @@ pub struct Client {
     /// Outbound control/input frames, drained by the session writer task.
     out: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     seq: Arc<std::sync::atomic::AtomicU64>,
+    /// Opus encoder for the phone microphone, alive while it streams.
+    mic: Mutex<Option<mic::MicEncoder>>,
+    /// Client-side MP4 recording of the session's video and audio.
+    recording: recording::RecorderHandle,
 }
 
 impl Client {
@@ -411,13 +534,16 @@ impl Client {
             s.stats.req_fps = 60;
             s.stats.req_kbps = 8_100;
             s.stats.req_codec = "h264".into();
+            s.session_id = new_session_id();
         }
         let stop = Arc::new(std::sync::atomic::AtomicBool::new(false));
         let (out, out_rx) = tokio::sync::mpsc::unbounded_channel::<Vec<u8>>();
         let out_for_run = out.clone();
+        let recording = Arc::new(recording::Recording::new());
         let join = {
             let shared = shared.clone();
             let stop = stop.clone();
+            let recording = recording.clone();
             std::thread::Builder::new()
                 .name("pd-client".into())
                 .spawn(move || {
@@ -440,14 +566,44 @@ impl Client {
                     let mut lost_since: Option<std::time::Instant> = None;
                     let mut attempt = 0u32;
                     loop {
-                        let result = rt.block_on(connect::run(
-                            addr.clone(),
-                            remote.clone(),
-                            shared.clone(),
-                            stop.clone(),
-                            out_for_run.clone(),
-                            out_rx.clone(),
-                        ));
+                        // stats.frames is reset per attempt so the loop can
+                        // tell whether this attempt actually streamed video.
+                        crate::lock_shared(&shared).stats.transport.clear();
+                        crate::lock_shared(&shared).stats.frames = 0;
+                        let creds = with_fresh_token(remote.clone());
+                        let result = rt.block_on(async {
+                            let attempt = connect::run(
+                                addr.clone(),
+                                creds,
+                                shared.clone(),
+                                stop.clone(),
+                                out_for_run.clone(),
+                                out_rx.clone(),
+                                recording.clone(),
+                            );
+                            tokio::pin!(attempt);
+                            let deadline = tokio::time::Instant::now() + ATTEMPT_OPEN_TIMEOUT;
+                            loop {
+                                tokio::select! {
+                                    result = &mut attempt => break result,
+                                    _ = tokio::time::sleep_until(deadline) => {
+                                        let opened = {
+                                            let s = crate::lock_shared(&shared);
+                                            !s.stats.transport.is_empty()
+                                        };
+                                        if opened {
+                                            // The transport is up: the stream
+                                            // itself may last hours, so it is
+                                            // no longer under the open timeout.
+                                            break attempt.await;
+                                        }
+                                        break Err(anyhow::anyhow!(
+                                            "connection attempt timed out"
+                                        ));
+                                    }
+                                }
+                            }
+                        });
                         if stop.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }
@@ -467,23 +623,34 @@ impl Client {
                         if was_up {
                             lost_since.get_or_insert_with(std::time::Instant::now);
                         }
-                        let give_up = match lost_since {
-                            // Never streamed: the first failure is real
-                            // (wrong PC, offline, refused), report it.
-                            None => true,
-                            Some(since) => since.elapsed() > RECONNECT_WINDOW,
-                        };
-                        if give_up || !is_retryable(&text) || s.replaced || s.updating {
+                        let now = std::time::Instant::now();
+                        let handed_over = s.handed_over && !s.replaced && !s.updating;
+                        let mut plan = plan_retry(
+                            was_up, lost_since, attempt, now, &text, s.replaced, s.updating,
+                        );
+                        if handed_over {
+                            // The link closes on purpose after control is
+                            // granted; reconnect at once as the controller even
+                            // when this viewer never decoded a frame yet.
+                            plan.give_up = false;
+                            plan.lost_since = Some(now);
+                            plan.attempt = 0;
+                        }
+                        lost_since = plan.lost_since;
+                        attempt = plan.attempt;
+                        if plan.give_up {
                             s.error = Some(text);
                             break;
                         }
                         // Not an error yet: the UI keeps showing "connecting".
                         s.error = None;
                         drop(s);
+                        let wait = if handed_over {
+                            std::time::Duration::from_millis(150)
+                        } else {
+                            retry_delay(attempt)
+                        };
                         attempt += 1;
-                        let wait = std::time::Duration::from_millis(
-                            (500u64 << attempt.min(3)).min(4_000),
-                        );
                         std::thread::sleep(wait);
                         if stop.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
@@ -498,6 +665,8 @@ impl Client {
             join,
             out,
             seq: Arc::new(std::sync::atomic::AtomicU64::new(1000)),
+            mic: Mutex::new(None),
+            recording,
         }
     }
 
@@ -694,6 +863,14 @@ impl Client {
 
     /// Blanks (or restores) the physical screen on the host.
     pub fn set_privacy_screen(&self, enabled: bool) -> bool {
+        self.set_privacy_screen_with_input(enabled, false)
+    }
+
+    /// Blanks (or restores) the physical screen on the host, optionally
+    /// blocking keyboard and mouse input at the PC while it is up. Remote
+    /// input keeps working because the host injects it from the same thread
+    /// that called `BlockInput`.
+    pub fn set_privacy_screen_with_input(&self, enabled: bool, block_input: bool) -> bool {
         use planetdesk_protocol::{v1, Envelope};
         self.send(Envelope {
             seq: 0,
@@ -701,6 +878,7 @@ impl Client {
                 v1::PrivacyScreenSet {
                     enabled,
                     message: String::new(),
+                    block_input: enabled && block_input,
                 },
             )),
         })
@@ -782,21 +960,33 @@ impl Client {
         thumb_rx: i32,
         thumb_ry: i32,
     ) -> bool {
-        use planetdesk_protocol::{v1, Envelope};
-        self.send(Envelope {
-            seq: 0,
-            body: Some(v1::envelope::Body::InputGamepad(v1::InputGamepad {
-                index,
-                buttons,
-                thumb_lx,
-                thumb_ly,
-                thumb_rx,
-                thumb_ry,
-                left_trigger,
-                right_trigger,
-                ..Default::default()
-            })),
-        })
+        use planetdesk_protocol::v1;
+        // Not queued on the reliable stream: the session's pad sender picks
+        // the newest state up and, over the internet, sends it on the
+        // unordered input channel with repeats.
+        let wake = {
+            let mut s = crate::lock_shared(&self.shared);
+            if s.view_only || s.handed_over {
+                return false;
+            }
+            s.pads.set(
+                v1::InputGamepad {
+                    index,
+                    buttons,
+                    thumb_lx,
+                    thumb_ly,
+                    thumb_rx,
+                    thumb_ry,
+                    left_trigger,
+                    right_trigger,
+                    ..Default::default()
+                },
+                std::time::Instant::now(),
+            );
+            s.pad_wake.clone()
+        };
+        wake.notify_one();
+        true
     }
 
     /// Moves the remote pointer. `x` and `y` are normalized to the streamed
@@ -988,9 +1178,68 @@ impl Client {
         })
     }
 
+    /// Sends 48 kHz mono microphone PCM. It is cut into 20 ms Opus packets;
+    /// the host plays them into VB-CABLE so PC apps hear the phone.
+    pub fn mic_pcm(&self, pcm: &[i16]) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        {
+            let s = crate::lock_shared(&self.shared);
+            if s.view_only || s.handed_over {
+                return false;
+            }
+        }
+        let packets = {
+            let mut guard = self.mic.lock().unwrap_or_else(|e| e.into_inner());
+            if guard.is_none() {
+                *guard = mic::MicEncoder::new();
+            }
+            match guard.as_mut() {
+                Some(enc) => enc.push(pcm),
+                None => return false,
+            }
+        };
+        packets.into_iter().all(|opus| {
+            self.send(Envelope {
+                seq: 0,
+                body: Some(v1::envelope::Body::MicAudio(v1::MicAudio { opus })),
+            })
+        })
+    }
+
+    /// Stops the microphone: the host closes VB-CABLE playback.
+    pub fn mic_stop(&self) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        *self.mic.lock().unwrap_or_else(|e| e.into_inner()) = None;
+        {
+            let mut s = crate::lock_shared(&self.shared);
+            s.stats.mic_ready = false;
+            s.stats.mic_error.clear();
+        }
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::MicAudio(v1::MicAudio::default())),
+        })
+    }
+
     /// Queues a control message. Returns false once the session is gone.
     pub fn send(&self, mut env: planetdesk_protocol::Envelope) -> bool {
         use std::sync::atomic::Ordering;
+        if matches!(
+            env.body,
+            Some(
+                planetdesk_protocol::v1::envelope::Body::InputPointer(_)
+                    | planetdesk_protocol::v1::envelope::Body::InputTouch(_)
+                    | planetdesk_protocol::v1::envelope::Body::InputKey(_)
+                    | planetdesk_protocol::v1::envelope::Body::InputGamepad(_)
+                    | planetdesk_protocol::v1::envelope::Body::InputScroll(_)
+                    | planetdesk_protocol::v1::envelope::Body::MicAudio(_)
+            )
+        ) {
+            let s = crate::lock_shared(&self.shared);
+            if s.view_only || s.handed_over {
+                return false;
+            }
+        }
         if env.seq == 0 {
             env.seq = self.seq.fetch_add(1, Ordering::Relaxed);
         }
@@ -1002,6 +1251,64 @@ impl Client {
 
     pub fn shared(&self) -> SharedHandle {
         self.shared.clone()
+    }
+
+    /// Asks the host to pass control from the current controller to us.
+    pub fn request_control(&self) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        {
+            let mut s = crate::lock_shared(&self.shared);
+            if !s.view_only || s.control_pending {
+                return false;
+            }
+            s.control_pending = true;
+            s.control_message.clear();
+        }
+        let ok = self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::ControlRequest(v1::ControlRequest {})),
+        });
+        if !ok {
+            let mut s = crate::lock_shared(&self.shared);
+            s.control_pending = false;
+        }
+        ok
+    }
+
+    /// Answers a viewer's handover prompt. `request_id` 0 uses the current one.
+    pub fn respond_control(&self, request_id: u64, accepted: bool) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        let id = {
+            let mut s = crate::lock_shared(&self.shared);
+            let id = if request_id == 0 {
+                s.control_request_id
+            } else {
+                request_id
+            };
+            if s.control_request_id == id {
+                s.control_request_id = 0;
+                s.control_request.clear();
+            }
+            id
+        };
+        if id == 0 {
+            return false;
+        }
+        self.send(Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::ControlResponse(v1::ControlResponse {
+                request_id: id,
+                accepted,
+            })),
+        })
+    }
+
+    pub fn clear_control_message(&self) {
+        crate::lock_shared(&self.shared).control_message.clear();
+    }
+
+    pub fn recording(&self) -> recording::RecorderHandle {
+        self.recording.clone()
     }
 
     /// A cloneable sender for the session thread: used by background update
@@ -1021,6 +1328,7 @@ impl Drop for Client {
         if let Some(j) = self.join.take() {
             let _ = j.join();
         }
+        let _ = self.recording.stop();
     }
 }
 
@@ -1239,13 +1547,78 @@ mod error_text_tests {
             "the relay refused this account token: authentication failed: token rejected: ExpiredSignature",
         );
         assert_eq!(expired, "session expired");
+        assert_eq!(
+            public_error("Firebase rejected the controller token: HTTP 400 INVALID_ID_TOKEN"),
+            "session expired"
+        );
     }
     #[test]
     fn network_drops_are_retried_but_refusals_are_not() {
         assert!(is_retryable("link lost"));
         assert!(is_retryable("timed out"));
+        assert!(is_retryable("connection attempt timed out"));
         assert!(!is_retryable("password required"));
         assert!(!is_retryable("closed: replaced"));
+        assert!(!is_retryable(
+            "the relay refused this account token: token rejected: ExpiredSignature"
+        ));
+        assert!(!is_retryable(
+            "Firebase rejected the controller token: INVALID_ID_TOKEN"
+        ));
+    }
+
+    #[test]
+    fn a_recovered_link_starts_a_fresh_reconnect_window() {
+        let first_drop = std::time::Instant::now();
+        let later = first_drop + std::time::Duration::from_secs(1_000);
+        // This attempt streamed video and then dropped: the outage begins now,
+        // not at the old drop, so the previous window cannot end it early.
+        let plan = plan_retry(true, Some(first_drop), 7, later, "link lost", false, false);
+        assert!(!plan.give_up);
+        assert_eq!(plan.lost_since, Some(later));
+        assert_eq!(plan.attempt, 0);
+    }
+
+    #[test]
+    fn the_window_expires_from_the_first_drop_and_resets_backoff() {
+        let lost = std::time::Instant::now();
+        let soon = lost + std::time::Duration::from_secs(10);
+        // A failed attempt keeps the original outage start and retry count.
+        let retry = plan_retry(false, Some(lost), 3, soon, "timed out", false, false);
+        assert!(!retry.give_up);
+        assert_eq!(retry.lost_since, Some(lost));
+        assert_eq!(retry.attempt, 3);
+
+        let late = lost + RECONNECT_WINDOW + std::time::Duration::from_secs(1);
+        let done = plan_retry(false, Some(lost), 9, late, "timed out", false, false);
+        assert!(done.give_up);
+    }
+
+    #[test]
+    fn a_session_that_never_streamed_stops_on_the_first_error() {
+        let now = std::time::Instant::now();
+        let plan = plan_retry(false, None, 0, now, "timed out", false, false);
+        assert!(plan.give_up);
+        assert_eq!(plan.lost_since, None);
+        assert_eq!(retry_delay(0), std::time::Duration::from_millis(500));
+        assert_eq!(retry_delay(1), std::time::Duration::from_millis(1_000));
+        assert_eq!(retry_delay(2), std::time::Duration::from_millis(2_000));
+        assert_eq!(retry_delay(9), std::time::Duration::from_millis(4_000));
+    }
+
+    #[test]
+    fn reconnects_prefer_the_latest_pushed_token() {
+        set_auth_token("refreshed-token");
+        let creds = with_fresh_token(Some(remote::Credentials {
+            uid: "uid".into(),
+            device_id: "123456789".into(),
+            id_token: "stale-token".into(),
+        }))
+        .expect("credentials");
+        assert_eq!(creds.id_token, "refreshed-token");
+        assert_eq!(creds.uid, "uid");
+        assert!(with_fresh_token(None).is_none());
+        set_auth_token("");
     }
 
     #[test]

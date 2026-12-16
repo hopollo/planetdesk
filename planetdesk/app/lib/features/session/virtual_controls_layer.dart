@@ -1783,6 +1783,7 @@ class _VirtualControlViewState extends State<_VirtualControlView> {
       case VirtualControlKind.padStick:
         _sendStick(offset);
       case VirtualControlKind.padTrigger:
+        _triggerDownY = event.localPosition.dy;
         _setTriggerFrom(event.localPosition);
       case VirtualControlKind.macro:
         widget.onMacro();
@@ -1823,10 +1824,15 @@ class _VirtualControlViewState extends State<_VirtualControlView> {
     );
   }
 
-  /// Top of the control is released, bottom is fully pressed, so a finger can
-  /// hold a trigger at any point between.
+  /// Where the finger landed on a trigger.
+  double _triggerDownY = 0;
+
+  /// A touch anywhere pulls the trigger fully: games often ignore a half
+  /// pull, and mapping the touch height to the value made taps near the top
+  /// register as nothing. Sliding up from the touch point eases it off.
   void _setTriggerFrom(Offset local) {
-    final value = (local.dy / widget.diameter).clamp(0.0, 1.0).toDouble();
+    final eased = ((_triggerDownY - local.dy) / widget.diameter).clamp(0.0, 1.0);
+    final value = (1.0 - eased).toDouble();
     final rounded = (value * 255).round();
     if (rounded == (_triggerValue * 255).round()) return;
     setState(() => _triggerValue = value);

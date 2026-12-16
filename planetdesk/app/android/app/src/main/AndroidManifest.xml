@@ -2,6 +2,7 @@
     <!-- QUIC to the host. Debug builds inject this; release builds need it here. -->
     <uses-permission android:name="android.permission.INTERNET" />
     <uses-permission android:name="android.permission.ACCESS_NETWORK_STATE" />
+    <uses-permission android:name="android.permission.RECORD_AUDIO" />
     <application
         android:label="PlanetDesk"
         android:name="${applicationName}"

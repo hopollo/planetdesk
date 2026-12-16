@@ -49,6 +49,12 @@ class HostFiles {
 
   static const MethodChannel _channel = MethodChannel('planetdesk/files');
 
+  /// Base name of a local path, used when dropping files onto a session.
+  static String localName(String path) {
+    final parts = path.split(RegExp(r'[\\/]')).where((part) => part.isNotEmpty);
+    return parts.isEmpty ? 'file' : parts.last;
+  }
+
   /// Where downloads land on the phone (`Android/data/.../files/PlanetDesk`).
   static Future<Directory> downloadDir() async {
     try {
@@ -147,8 +153,46 @@ class HostFiles {
     String remotePath, {
     TransferProgress? onProgress,
   }) async {
+    final result = await _upload(local, remotePath, onProgress: onProgress);
+    return result.bytes;
+  }
+
+  /// Uploads [local] into the host's received-files folder (configured folder
+  /// or the signed-in user's Downloads). Returns the path the host wrote.
+  Future<String> dropFile(
+    File local, {
+    TransferProgress? onProgress,
+  }) async {
+    final name = localName(local.path);
+    final result = await _upload(
+      local,
+      '@drop/$name',
+      onProgress: onProgress,
+    );
+    return result.path;
+  }
+
+  Future<({int bytes, String path})> _upload(
+    File local,
+    String remotePath, {
+    TransferProgress? onProgress,
+  }) async {
     final total = local.lengthSync();
+    if (total == 0) {
+      final before = _writeRevision();
+      _session.fileWrite(remotePath, 0, Uint8List(0), truncate: true);
+      final ack = await _await(
+        () => _writeRevision() > before ? _writtenMeta() : null,
+        timeout: const Duration(seconds: 20),
+        tag: 'write $remotePath@0',
+      );
+      final error = ack['error'] as String? ?? '';
+      if (error.isNotEmpty) throw FileTransferException(error);
+      final path = ack['path'] as String? ?? remotePath;
+      return (bytes: 0, path: path);
+    }
     var offset = 0;
+    var target = remotePath;
     while (true) {
       final slice = await _readSlice(local, offset);
       if (slice.isEmpty) break;
@@ -168,11 +212,13 @@ class HostFiles {
       if (error.isNotEmpty) throw FileTransferException(error);
       final written = (ack['written'] as num?)?.toInt() ?? 0;
       if (written <= 0) throw FileTransferException('host wrote nothing');
+      final path = ack['path'] as String? ?? '';
+      if (path.isNotEmpty) target = path;
       offset += written;
       onProgress?.call(offset, total);
       if (offset >= total) break;
     }
-    return offset;
+    return (bytes: offset, path: target);
   }
 
   Future<Uint8List> _readSlice(File file, int offset) async {

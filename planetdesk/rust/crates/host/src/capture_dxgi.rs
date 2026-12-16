@@ -496,7 +496,10 @@ mod imp {
                         break;
                     }
                     if failures == 1 || failures % 25 == 0 {
-                        tracing::warn!(attempts = failures, "capture stopped, restarting on a fresh thread");
+                        tracing::warn!(
+                            attempts = failures,
+                            "capture stopped, restarting on a fresh thread"
+                        );
                     }
                     std::thread::sleep(Duration::from_millis(200));
                 }
@@ -518,45 +521,45 @@ mod imp {
         refresh: &AtomicBool,
         mut failures: u32,
     ) -> u32 {
-                crate::system::keep_display_on();
-                let mut dupl = match Duplicator::open(device, device_name, output_index) {
-                    Ok(d) => d,
-                    Err(e) => {
-                        if failures % 25 == 0 {
-                            tracing::warn!(error = %e, "could not open duplication, retrying");
-                        }
-                        return failures + 1;
+        crate::system::keep_display_on();
+        let mut dupl = match Duplicator::open(device, device_name, output_index) {
+            Ok(d) => d,
+            Err(e) => {
+                if failures % 25 == 0 {
+                    tracing::warn!(error = %e, "could not open duplication, retrying");
+                }
+                return failures + 1;
+            }
+        };
+        let mut last_send = Instant::now() - min_interval;
+        while !stop.load(Ordering::Relaxed) {
+            if !min_interval.is_zero() && last_send.elapsed() < min_interval {
+                std::thread::sleep(min_interval - last_send.elapsed());
+                continue;
+            }
+            match dupl.acquire(8) {
+                Ok(Some(mut frame)) => {
+                    if failures > 0 {
+                        // The controller's decoder was likely starved
+                        // while duplication was invalid; the first
+                        // recovered frame has to be an IDR.
+                        refresh.store(true, Ordering::Relaxed);
                     }
-                };
-                let mut last_send = Instant::now() - min_interval;
-                while !stop.load(Ordering::Relaxed) {
-                    if !min_interval.is_zero() && last_send.elapsed() < min_interval {
-                        std::thread::sleep(min_interval - last_send.elapsed());
-                        continue;
-                    }
-                    match dupl.acquire(8) {
-                        Ok(Some(mut frame)) => {
-                            if failures > 0 {
-                                // The controller's decoder was likely starved
-                                // while duplication was invalid; the first
-                                // recovered frame has to be an IDR.
-                                refresh.store(true, Ordering::Relaxed);
-                            }
-                            failures = 0;
-                            frame.ts_us = started.elapsed().as_micros() as u64;
-                            last_send = Instant::now();
-                            if tx.try_send(frame).is_err() {
-                                // Consumer is behind: keep the newest frame only.
-                                tracing::trace!("capture frame dropped, consumer busy");
-                            }
-                        }
-                        Ok(None) => {}
-                        Err(e) => {
-                            tracing::debug!(error = %e, "capture lost");
-                            return failures + 1;
-                        }
+                    failures = 0;
+                    frame.ts_us = started.elapsed().as_micros() as u64;
+                    last_send = Instant::now();
+                    if tx.try_send(frame).is_err() {
+                        // Consumer is behind: keep the newest frame only.
+                        tracing::trace!("capture frame dropped, consumer busy");
                     }
                 }
-                failures
+                Ok(None) => {}
+                Err(e) => {
+                    tracing::debug!(error = %e, "capture lost");
+                    return failures + 1;
+                }
+            }
+        }
+        failures
     }
 }

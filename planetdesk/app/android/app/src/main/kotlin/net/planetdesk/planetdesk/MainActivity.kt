@@ -8,7 +8,10 @@ import android.graphics.drawable.ColorDrawable
 import android.hardware.input.InputManager
 import android.media.AudioAttributes
 import android.media.AudioFormat
+import android.media.AudioRecord
 import android.media.AudioTrack
+import android.media.MediaRecorder
+import android.content.pm.PackageManager
 import android.net.Uri
 import android.os.Bundle
 import android.provider.OpenableColumns
@@ -55,6 +58,13 @@ class MainActivity : FlutterActivity() {
     private var clipboardChannel: MethodChannel? = null
 
     private var gamepadChannel: MethodChannel? = null
+
+    // Phone microphone streamed to the PC (VB-CABLE on the host).
+    private var micChannel: MethodChannel? = null
+    private var micRecord: AudioRecord? = null
+    private var micThread: Thread? = null
+    @Volatile private var micRunning = false
+    private var pendingMicPermission: MethodChannel.Result? = null
     private var gamepadActive = false
     private val gamepadStates = LinkedHashMap<Int, GamepadState>()
     private val gamepadIndexes = LinkedHashMap<Int, Int>()
@@ -75,6 +85,10 @@ class MainActivity : FlutterActivity() {
     private companion object {
         const val GOOGLE_SIGN_IN = 9001
         const val PICK_FILE = 9002
+        const val MIC_PERMISSION = 9003
+        const val MIC_RATE = 48000
+        // 20 ms at 48 kHz mono: one Opus packet per read.
+        const val MIC_FRAME = 960
 
         // XInput button bits, the protocol's InputGamepad.buttons layout.
         const val GP_UP = 0x1
@@ -305,6 +319,118 @@ class MainActivity : FlutterActivity() {
                 else -> result.notImplemented()
             }
         }
+
+        // Microphone: "start" asks for RECORD_AUDIO if needed, then streams
+        // 20 ms PCM frames back to Dart as "pcm" calls until "stop".
+        micChannel = MethodChannel(flutterEngine.dartExecutor.binaryMessenger, "planetdesk/mic")
+        micChannel?.setMethodCallHandler { call, result ->
+            when (call.method) {
+                "start" -> {
+                    if (checkSelfPermission(android.Manifest.permission.RECORD_AUDIO) ==
+                        PackageManager.PERMISSION_GRANTED
+                    ) {
+                        result.success(if (startMic()) "ok" else "failed")
+                    } else {
+                        pendingMicPermission?.success("denied")
+                        pendingMicPermission = result
+                        requestPermissions(
+                            arrayOf(android.Manifest.permission.RECORD_AUDIO),
+                            MIC_PERMISSION,
+                        )
+                    }
+                }
+                "stop" -> {
+                    stopMic()
+                    result.success(true)
+                }
+                else -> result.notImplemented()
+            }
+        }
+    }
+
+    // ---- microphone ---------------------------------------------------------
+
+    override fun onRequestPermissionsResult(
+        requestCode: Int,
+        permissions: Array<out String>,
+        grantResults: IntArray,
+    ) {
+        super.onRequestPermissionsResult(requestCode, permissions, grantResults)
+        if (requestCode != MIC_PERMISSION) return
+        val pending = pendingMicPermission ?: return
+        pendingMicPermission = null
+        val granted = grantResults.isNotEmpty() &&
+            grantResults[0] == PackageManager.PERMISSION_GRANTED
+        pending.success(if (!granted) "denied" else if (startMic()) "ok" else "failed")
+    }
+
+    @android.annotation.SuppressLint("MissingPermission")
+    private fun startMic(): Boolean {
+        if (micRunning) return true
+        val minBuf = AudioRecord.getMinBufferSize(
+            MIC_RATE,
+            AudioFormat.CHANNEL_IN_MONO,
+            AudioFormat.ENCODING_PCM_16BIT,
+        )
+        if (minBuf <= 0) return false
+        val record = try {
+            // VOICE_COMMUNICATION turns on the phone's echo canceller and noise
+            // suppression, which matters since the PC audio plays nearby.
+            AudioRecord(
+                MediaRecorder.AudioSource.VOICE_COMMUNICATION,
+                MIC_RATE,
+                AudioFormat.CHANNEL_IN_MONO,
+                AudioFormat.ENCODING_PCM_16BIT,
+                maxOf(minBuf, MIC_FRAME * 2 * 4),
+            )
+        } catch (e: Exception) {
+            return false
+        }
+        if (record.state != AudioRecord.STATE_INITIALIZED) {
+            record.release()
+            return false
+        }
+        try {
+            record.startRecording()
+        } catch (e: IllegalStateException) {
+            record.release()
+            return false
+        }
+        micRecord = record
+        micRunning = true
+        micThread = Thread({
+            val samples = ShortArray(MIC_FRAME)
+            while (micRunning) {
+                val n = record.read(samples, 0, MIC_FRAME)
+                if (n <= 0) {
+                    if (n < 0) break
+                    continue
+                }
+                val bytes = ByteArray(n * 2)
+                java.nio.ByteBuffer.wrap(bytes)
+                    .order(java.nio.ByteOrder.LITTLE_ENDIAN)
+                    .asShortBuffer()
+                    .put(samples, 0, n)
+                runOnUiThread {
+                    if (micRunning) micChannel?.invokeMethod("pcm", bytes)
+                }
+            }
+        }, "pd-mic").also { it.start() }
+        return true
+    }
+
+    private fun stopMic() {
+        micRunning = false
+        micRecord?.let {
+            try {
+                it.stop()
+            } catch (_: IllegalStateException) {
+            }
+        }
+        micThread?.join(200)
+        micThread = null
+        micRecord?.release()
+        micRecord = null
     }
 
     // ---- clipboard images ---------------------------------------------------
@@ -768,6 +894,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        stopMic()
         stop()
         pendingVideoAttach = null
         VideoBridge.nativeSetSurface(null)

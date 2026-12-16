@@ -14,15 +14,16 @@ use windows::Win32::Foundation::{
 use windows::Win32::System::LibraryLoader::GetModuleHandleW;
 use windows::Win32::System::Threading::CreateMutexW;
 use windows::Win32::UI::Shell::{
-    ExtractIconW, Shell_NotifyIconW, NIF_ICON, NIF_MESSAGE, NIF_TIP, NIM_ADD, NIM_DELETE,
-    NOTIFYICONDATAW,
+    ExtractIconW, Shell_NotifyIconW, NIF_ICON, NIF_INFO, NIF_MESSAGE, NIF_TIP, NIIF_INFO, NIM_ADD,
+    NIM_DELETE, NIM_MODIFY, NOTIFYICONDATAW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     AppendMenuW, CreatePopupMenu, CreateWindowExW, DefWindowProcW, DestroyMenu, DestroyWindow,
     DispatchMessageW, GetCursorPos, GetMessageW, GetWindowLongPtrW, LoadIconW, PostMessageW,
     PostQuitMessage, RegisterClassW, SetWindowLongPtrW, TrackPopupMenu, TranslateMessage,
-    GWLP_USERDATA, IDI_APPLICATION, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY, TPM_RIGHTBUTTON, WM_APP,
-    WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP, WM_RBUTTONUP, WNDCLASSW,
+    GWLP_USERDATA, IDI_APPLICATION, MF_GRAYED, MF_SEPARATOR, MF_STRING, TPM_NONOTIFY,
+    TPM_RIGHTBUTTON, WM_APP, WM_CLOSE, WM_COMMAND, WM_CONTEXTMENU, WM_DESTROY, WM_LBUTTONUP,
+    WM_RBUTTONUP, WNDCLASSW,
 };
 use windows::Win32::UI::WindowsAndMessaging::{
     EnumWindows, FindWindowW, GetWindowTextW, GetWindowThreadProcessId, IsIconic,
@@ -35,6 +36,9 @@ const SHOW_MSG: u32 = WM_APP + 2;
 const CLASS_NAME: PCWSTR = w!("PlanetDeskTrayWindow");
 const OPEN_ID: usize = 1;
 const QUIT_ID: usize = 2;
+const CHECK_ID: usize = 3;
+/// A manual update check is running; its menu item is greyed meanwhile.
+static CHECKING: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
 
 /// What the tray asks the GUI to do.
 #[derive(Debug, Clone, Copy, PartialEq, Eq)]
@@ -130,6 +134,7 @@ unsafe extern "system" fn wndproc(hwnd: HWND, msg: u32, wparam: WPARAM, lparam: 
                         show_main_window();
                         let _ = state.tx.send(Event::Open);
                     }
+                    CHECK_ID => start_update_check(hwnd),
                     QUIT_ID => {
                         let _ = state.tx.send(Event::Quit);
                         let _ = unsafe { PostMessageW(Some(hwnd), WM_CLOSE, WPARAM(0), LPARAM(0)) };
@@ -170,7 +175,19 @@ unsafe fn show_menu(hwnd: HWND, state: *const State) {
     };
     let open = to_wide("Open PlanetDesk");
     let quit = to_wide("Quit PlanetDesk");
+    let checking = CHECKING.load(std::sync::atomic::Ordering::SeqCst);
+    let check = to_wide(if checking {
+        "Checking for updates…"
+    } else {
+        "Check for updates"
+    });
+    let check_flags = if checking {
+        MF_STRING | MF_GRAYED
+    } else {
+        MF_STRING
+    };
     let _ = unsafe { AppendMenuW(menu, MF_STRING, OPEN_ID, PCWSTR(open.as_ptr())) };
+    let _ = unsafe { AppendMenuW(menu, check_flags, CHECK_ID, PCWSTR(check.as_ptr())) };
     let _ = unsafe { AppendMenuW(menu, MF_SEPARATOR, 0, PCWSTR::null()) };
     let _ = unsafe { AppendMenuW(menu, MF_STRING, QUIT_ID, PCWSTR(quit.as_ptr())) };
     let mut point = POINT::default();
@@ -270,6 +287,55 @@ fn message_loop() {
 
 fn to_wide(text: &str) -> Vec<u16> {
     text.encode_utf16().chain([0]).collect()
+}
+
+/// Runs the GitHub check off the tray thread and reports the result in a
+/// notification. A second click while it runs does nothing.
+fn start_update_check(hwnd: HWND) {
+    use std::sync::atomic::Ordering;
+    if CHECKING.swap(true, Ordering::SeqCst) {
+        return;
+    }
+    // HWND is not Send; the shell accepts the address from any thread.
+    let address = hwnd.0 as usize;
+    let spawned = std::thread::Builder::new()
+        .name("pd-update-check".into())
+        .spawn(move || {
+            use crate::github_check::Outcome;
+            let (title, text) = match crate::github_check::check_and_install() {
+                Outcome::UpToDate(v) => (
+                    "PlanetDesk is up to date".to_string(),
+                    format!("Version {v} is the latest."),
+                ),
+                Outcome::Installing(v) => (
+                    format!("Updating to {v}"),
+                    "Accept the Windows prompt. PlanetDesk restarts when it is done.".to_string(),
+                ),
+                Outcome::Failed(e) => ("Update check failed".to_string(), e),
+            };
+            notify(HWND(address as *mut _), &title, &text);
+            CHECKING.store(false, Ordering::SeqCst);
+        });
+    if spawned.is_err() {
+        CHECKING.store(false, Ordering::SeqCst);
+    }
+}
+
+/// Shows a balloon / toast from the tray icon.
+fn notify(hwnd: HWND, title: &str, text: &str) {
+    let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
+    data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
+    data.hWnd = hwnd;
+    data.uID = 1;
+    data.uFlags = NIF_INFO;
+    data.dwInfoFlags = NIIF_INFO;
+    let title = to_wide(title);
+    let n = title.len().min(data.szInfoTitle.len() - 1);
+    data.szInfoTitle[..n].copy_from_slice(&title[..n]);
+    let text = to_wide(text);
+    let n = text.len().min(data.szInfo.len() - 1);
+    data.szInfo[..n].copy_from_slice(&text[..n]);
+    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
 }
 
 /// Shows and focuses this process's egui window from the tray thread.

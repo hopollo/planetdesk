@@ -196,6 +196,20 @@ impl DeviceList {
             .is_ok()
     }
 
+    /// Asks the relay to wake a sleeping device through another online host of
+    /// this account on the same subnet.
+    pub fn wake(&self, id: &str) -> bool {
+        let id = id.trim();
+        if id.is_empty() {
+            return false;
+        }
+        self.commands
+            .send(Command::Relay(ClientMsg::Wake {
+                device_id: id.to_string(),
+            }))
+            .is_ok()
+    }
+
     /// The credentials a session needs, when the list is signed in.
     pub fn credentials(&self, device_id: &str) -> Option<crate::RemoteCredentials> {
         let device_id = device_id.trim();
@@ -384,6 +398,7 @@ mod tests {
                 lan_cert_hash: String::new(),
                 mac: String::new(),
                 broadcast: String::new(),
+                version: String::new(),
             },
             online: true,
             last_seen: 42,
@@ -431,6 +446,13 @@ mod tests {
         let creds = list.credentials("123").expect("credentials");
         assert_eq!(creds.device_id, "123");
         assert_eq!(creds.id_token, "token");
+    }
+
+    #[test]
+    fn wake_requires_a_device_id_and_queues_the_message() {
+        let list = list();
+        assert!(!list.wake("  "));
+        assert!(list.wake("123456789"));
     }
 
     #[test]

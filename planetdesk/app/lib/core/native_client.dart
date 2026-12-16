@@ -69,6 +69,10 @@ typedef _SizeC = IntPtr Function(Pointer<Void>);
 typedef _SizeD = int Function(Pointer<Void>);
 typedef _StatusC = Int32 Function(Pointer<Void>, Pointer<Utf8>, IntPtr);
 typedef _StatusD = int Function(Pointer<Void>, Pointer<Utf8>, int);
+typedef _ControlRequestC = Int32 Function(Pointer<Void>);
+typedef _ControlRequestD = int Function(Pointer<Void>);
+typedef _ControlRespondC = Int32 Function(Pointer<Void>, Uint64, Int32);
+typedef _ControlRespondD = int Function(Pointer<Void>, int, int);
 typedef _PointerC = Int32 Function(Pointer<Void>, Float, Float, Uint32);
 typedef _PointerD = int Function(Pointer<Void>, double, double, int);
 typedef _PointerRelC = Int32 Function(Pointer<Void>, Int32, Int32, Uint32);
@@ -100,9 +104,13 @@ typedef _GamepadD =
       int,
     );
 typedef _ScrollC = Int32 Function(Pointer<Void>, Int32, Int32);
+typedef _MicC = Int32 Function(Pointer<Void>, Pointer<Int16>, IntPtr);
+typedef _MicD = int Function(Pointer<Void>, Pointer<Int16>, int);
 typedef _ScrollD = int Function(Pointer<Void>, int, int);
 typedef _SystemC = Int32 Function(Pointer<Void>, Int32);
 typedef _SystemD = int Function(Pointer<Void>, int);
+typedef _PrivacyScreenC = Int32 Function(Pointer<Void>, Int32, Int32);
+typedef _PrivacyScreenD = int Function(Pointer<Void>, int, int);
 typedef _ScheduleC = Int32 Function(Pointer<Void>, Uint32, Uint32);
 typedef _ScheduleD = int Function(Pointer<Void>, int, int);
 typedef _DrawCtlC = Int32 Function(Pointer<Void>, Int32);
@@ -128,6 +136,10 @@ typedef _AudioReadC = Int32 Function(Pointer<Void>, Pointer<Int16>, IntPtr);
 typedef _AudioReadD = int Function(Pointer<Void>, Pointer<Int16>, int);
 typedef _AudioCtlC = Int32 Function(Pointer<Void>, Int32);
 typedef _AudioCtlD = int Function(Pointer<Void>, int);
+typedef _RecordingStartC = Int32 Function(Pointer<Void>, Pointer<Utf8>);
+typedef _RecordingStartD = int Function(Pointer<Void>, Pointer<Utf8>);
+typedef _RecordingStopC = Int32 Function(Pointer<Void>);
+typedef _RecordingStopD = int Function(Pointer<Void>);
 typedef _FileListC = Int32 Function(Pointer<Void>, Pointer<Utf8>);
 typedef _FileListD = int Function(Pointer<Void>, Pointer<Utf8>);
 typedef _FileReadC =
@@ -180,6 +192,8 @@ class NativeSession {
   final DynamicLibrary _lib;
   Pointer<Void> _handle = nullptr;
   Timer? _timer;
+  Timer? _authTimer;
+  bool _assisting = false;
   bool _busy = false;
 
   final ValueNotifier<ui.Image?> image = ValueNotifier(null);
@@ -489,20 +503,24 @@ class NativeSession {
     } catch (e) {
       debugPrint('account token unavailable: $e');
     }
-    try {
-      final setter = _lib
-          .lookupFunction<
-            Int32 Function(Pointer<Utf8>),
-            int Function(Pointer<Utf8>)
-          >('pd_set_auth_token');
-      final text = (token ?? '').toNativeUtf8();
+    // Keep the last good token when a refresh fails offline: the native
+    // reconnect loop will keep trying until a new one can be fetched.
+    if (token != null && token.isNotEmpty) {
       try {
-        setter(text);
-      } finally {
-        malloc.free(text);
+        final setter = _lib
+            .lookupFunction<
+              Int32 Function(Pointer<Utf8>),
+              int Function(Pointer<Utf8>)
+            >('pd_set_auth_token');
+        final text = token.toNativeUtf8();
+        try {
+          setter(text);
+        } finally {
+          malloc.free(text);
+        }
+      } catch (e) {
+        debugPrint('auth token not sent: $e');
       }
-    } catch (e) {
-      debugPrint('auth token not sent: $e');
     }
     return token;
   }
@@ -559,6 +577,7 @@ class NativeSession {
       return;
     }
     if (_handle != nullptr) disconnect();
+    _assisting = assisting;
     final addr = address.toNativeUtf8();
     try {
       final uid = Account.instance.session?.uid ?? '';
@@ -569,6 +588,23 @@ class NativeSession {
       malloc.free(addr);
     }
     _timer ??= Timer.periodic(const Duration(milliseconds: 33), (_) => _tick());
+    _authTimer?.cancel();
+    if (!assisting && !kIsWeb) {
+      // Firebase ID tokens last about an hour. Keep the native side on a
+      // fresh one so a reconnect after a network change never presents an
+      // expired token to the relay or the host.
+      _authTimer = Timer.periodic(const Duration(minutes: 5), (_) {
+        if (_closed || _handle == nullptr) return;
+        unawaited(_sendAuthToken());
+      });
+    }
+  }
+
+  /// Pushes the newest account token to native code, e.g. after the app
+  /// returns from the background where timers were paused.
+  Future<void> refreshAuthToken() async {
+    if (_closed || _handle == nullptr || _assisting || kIsWeb) return;
+    await _sendAuthToken();
   }
 
   /// Starts a session that may fall back to the relay, degrading to a direct
@@ -622,6 +658,9 @@ class NativeSession {
   void disconnect() {
     _timer?.cancel();
     _timer = null;
+    _authTimer?.cancel();
+    _authTimer = null;
+    _assisting = false;
     // The buffers are idle here: [_tick] is guarded by `_busy` and the timer is
     // gone, so nothing can be reading them while they are released.
     _freeFrameBuffers();
@@ -744,6 +783,26 @@ class NativeSession {
 
   void scroll(int dy) => scrollBy(0, dy);
 
+  Pointer<Int16> _micBuf = nullptr;
+  int _micBufLen = 0;
+
+  /// Sends 48 kHz mono microphone PCM; an empty list stops the host mic.
+  void micAudio(Int16List pcm) {
+    if (_handle == nullptr) return;
+    final send = _lib.lookupFunction<_MicC, _MicD>('pd_mic_audio');
+    if (pcm.isEmpty) {
+      send(_handle, nullptr, 0);
+      return;
+    }
+    if (_micBufLen < pcm.length) {
+      if (_micBuf != nullptr) calloc.free(_micBuf);
+      _micBuf = calloc<Int16>(pcm.length);
+      _micBufLen = pcm.length;
+    }
+    _micBuf.asTypedList(pcm.length).setAll(0, pcm);
+    send(_handle, _micBuf, pcm.length);
+  }
+
   /// One wheel notch on either axis. Positive scrolls down/right.
   void scrollBy(int dx, int dy) {
     if (_handle == nullptr || (dx == 0 && dy == 0)) return;
@@ -838,12 +897,14 @@ class NativeSession {
     }
   }
 
-  /// Blanks or restores the physical screen on the host.
-  void setPrivacyScreen(bool enabled) {
+  /// Blanks or restores the physical screen on the host. [blockInput] also
+  /// blocks the PC's local keyboard and mouse while the screen is blanked.
+  void setPrivacyScreen(bool enabled, {bool blockInput = false}) {
     if (_handle == nullptr) return;
-    _lib.lookupFunction<_SystemC, _SystemD>('pd_privacy_screen')(
+    _lib.lookupFunction<_PrivacyScreenC, _PrivacyScreenD>('pd_privacy_screen')(
       _handle,
       enabled ? 1 : 0,
+      blockInput ? 1 : 0,
     );
   }
 
@@ -1075,6 +1136,65 @@ class NativeSession {
       _handle,
       enabled ? 1 : 0,
     );
+  }
+
+  /// Starts muxing the incoming session stream to [path] as MP4.
+  bool startRecording(String path) {
+    if (_handle == nullptr) return false;
+    final ptr = path.toNativeUtf8();
+    try {
+      final start =
+          _lib.lookupFunction<_RecordingStartC, _RecordingStartD>(
+            'pd_recording_start',
+          );
+      return start(_handle, ptr) == 1;
+    } finally {
+      malloc.free(ptr);
+    }
+  }
+
+  /// Stops recording and finalizes the MP4: 1 saved, 0 nothing running, -1 error.
+  int stopRecording() {
+    if (_handle == nullptr) return -1;
+    final stop = _lib.lookupFunction<_RecordingStopC, _RecordingStopD>(
+      'pd_recording_stop',
+    );
+    return stop(_handle);
+  }
+
+  /// Reads the native status immediately instead of waiting for the next tick.
+  void refreshStats() {
+    if (_handle != nullptr) _readStats();
+  }
+
+  /// Asks the host's controller to hand over input control (view-only mode).
+  bool requestControl() {
+    if (_handle == nullptr) return false;
+    return _lib
+            .lookupFunction<_ControlRequestC, _ControlRequestD>(
+              'pd_request_control',
+            )(_handle) ==
+        1;
+  }
+
+  /// Accepts or declines a viewer's handover request. 0 targets the request
+  /// currently shown in [stats].
+  bool respondControl(int requestId, {required bool accept}) {
+    if (_handle == nullptr) return false;
+    return _lib
+            .lookupFunction<_ControlRespondC, _ControlRespondD>(
+              'pd_respond_control',
+            )(_handle, requestId, accept ? 1 : 0) ==
+        1;
+  }
+
+  /// Dismisses the last control result message.
+  void clearControlMessage() {
+    if (_handle == nullptr) return;
+    _lib
+        .lookupFunction<_ControlRequestC, _ControlRequestD>(
+          'pd_clear_control_message',
+        )(_handle);
   }
 
   void _readStats() {

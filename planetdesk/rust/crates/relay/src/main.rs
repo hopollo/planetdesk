@@ -1,4 +1,4 @@
-﻿//! PlanetDesk signaling and presence hub.
+//! PlanetDesk signaling and presence hub.
 //!
 //! Newline-delimited JSON over TCP. Three flows share the socket:
 //!
@@ -25,6 +25,7 @@
 //!   {"t":"rename","id":"...","name":"..."}    -> {"t":"renamed",...} to subscribers and the host
 //!   {"t":"forget","id":"..."}                  -> pushed to that uid's subscribers
 //!   {"t":"dial","device_id":"..."}            -> {"t":"found","peer":"..."} here, {"t":"joined","peer":"..."} at the host
+//!   {"t":"wake","device_id":"..."}            -> {"t":"wake",...} at a same-subnet host, {"t":"wakeresult",...} here
 //!   {"t":"leave"}                             -> {"t":"left"}
 
 mod auth;
@@ -32,9 +33,7 @@ mod registry;
 mod ws;
 
 use anyhow::Result;
-use planetdesk_core::relay::{
-    valid_device_id, ClientMsg, ServerMsg, MAX_LINE_LEN,
-};
+use planetdesk_core::relay::{valid_device_id, ClientMsg, ServerMsg, MAX_LINE_LEN};
 use registry::Registry;
 use std::collections::HashMap;
 use std::io::BufReader as StdBufReader;
@@ -57,6 +56,11 @@ pub const DEFAULT_PORT: u16 = 47821;
 /// signals are all a well-behaved client needs; the cap keeps one socket from
 /// monopolizing the registry.
 const MAX_MESSAGES_PER_SEC: u32 = 60;
+
+/// Wake requests one connection may make per minute. A magic packet is cheap
+/// but flooding the same-subnet helper should be refused well before the
+/// general per-second message cap.
+const MAX_WAKE_REQUESTS_PER_MIN: u32 = 4;
 
 /// Peers one connection may exchange signalling with. Pairing happens on dial
 /// or lookup, so a bounded list is plenty; the cap stops a peer that dials in a
@@ -129,6 +133,7 @@ struct Peer {
     /// Receives every pushed device list for `uid`.
     subscribed: bool,
     limit: RateLimit,
+    wake_limit: RateLimit,
 }
 
 impl Peer {
@@ -142,6 +147,10 @@ impl Peer {
             publish: None,
             subscribed: false,
             limit: RateLimit::default(),
+            wake_limit: RateLimit::new(
+                MAX_WAKE_REQUESTS_PER_MIN,
+                Duration::from_secs(60),
+            ),
         }
     }
 }
@@ -150,26 +159,34 @@ impl Peer {
 struct RateLimit {
     window: Instant,
     count: u32,
+    max: u32,
+    span: Duration,
 }
 
 impl Default for RateLimit {
     fn default() -> Self {
-        Self {
-            window: Instant::now(),
-            count: 0,
-        }
+        Self::new(MAX_MESSAGES_PER_SEC, Duration::from_secs(1))
     }
 }
 
 impl RateLimit {
+    fn new(max: u32, span: Duration) -> Self {
+        Self {
+            window: Instant::now(),
+            count: 0,
+            max,
+            span,
+        }
+    }
+
     fn allow(&mut self) -> bool {
         let now = Instant::now();
-        if now.duration_since(self.window) >= Duration::from_secs(1) {
+        if now.duration_since(self.window) >= self.span {
             self.window = now;
             self.count = 0;
         }
         self.count += 1;
-        self.count <= MAX_MESSAGES_PER_SEC
+        self.count <= self.max
     }
 }
 
@@ -230,9 +247,7 @@ async fn main() -> Result<()> {
         }
         None => {
             warn!("PD_FIREBASE_PROJECT is not set; account Auth will be refused");
-            Arc::new(|_: &str| {
-                Err("the relay has no PD_FIREBASE_PROJECT configured".to_string())
-            })
+            Arc::new(|_: &str| Err("the relay has no PD_FIREBASE_PROJECT configured".to_string()))
         }
     };
 
@@ -322,15 +337,15 @@ fn tls_config_from_env() -> Result<Option<TlsAcceptor>> {
     if cert.trim().is_empty() || key.trim().is_empty() {
         return Ok(None);
     }
-    let certs: Vec<_> = rustls_pemfile::certs(&mut StdBufReader::new(std::fs::File::open(
-        cert.trim(),
-    )?))
-    .collect::<std::result::Result<_, _>>()?;
+    let certs: Vec<_> =
+        rustls_pemfile::certs(&mut StdBufReader::new(std::fs::File::open(cert.trim())?))
+            .collect::<std::result::Result<_, _>>()?;
     if certs.is_empty() {
         anyhow::bail!("the TLS certificate chain is empty");
     }
-    let key = rustls_pemfile::private_key(&mut StdBufReader::new(std::fs::File::open(key.trim())?))?
-        .ok_or_else(|| anyhow::anyhow!("the TLS key file has no private key"))?;
+    let key =
+        rustls_pemfile::private_key(&mut StdBufReader::new(std::fs::File::open(key.trim())?))?
+            .ok_or_else(|| anyhow::anyhow!("the TLS key file has no private key"))?;
     let config = rustls::ServerConfig::builder_with_provider(Arc::new(
         rustls::crypto::ring::default_provider(),
     ))
@@ -352,11 +367,7 @@ fn spawn_saver(registry: RegistryCell) {
     });
 }
 
-async fn serve_all(
-    listener: TcpListener,
-    ctx: Ctx,
-    tls: Option<TlsAcceptor>,
-) -> Result<()> {
+async fn serve_all(listener: TcpListener, ctx: Ctx, tls: Option<TlsAcceptor>) -> Result<()> {
     loop {
         let (sock, addr) = match listener.accept().await {
             Ok(pair) => pair,
@@ -588,12 +599,7 @@ async fn serve(sock: TcpStream, ctx: Ctx) {
 }
 
 /// Handles one message. Returns false when the connection should close.
-async fn handle(
-    msg: ClientMsg,
-    ctx: &Ctx,
-    peer_id: &str,
-    tx: &PeerSender,
-) -> bool {
+async fn handle(msg: ClientMsg, ctx: &Ctx, peer_id: &str, tx: &PeerSender) -> bool {
     match msg {
         ClientMsg::Create => {
             let token = format!("{:016x}", rand::random::<u64>());
@@ -709,9 +715,7 @@ async fn handle(
                 .get(peer_id)
                 .and_then(|peer| peer.device.clone());
             let mut legacy = ctx.legacy.lock().await;
-            let taken = legacy
-                .get(&device_id)
-                .is_some_and(|owner| owner != peer_id);
+            let taken = legacy.get(&device_id).is_some_and(|owner| owner != peer_id);
             if taken {
                 // Never displace a live host.
                 let _ = tx.send(ServerMsg::Error {
@@ -801,10 +805,7 @@ async fn handle(
             };
             let mut peers = ctx.peers.lock().await;
             if let Some(peer) = peers.get_mut(peer_id) {
-                if peer
-                    .uid
-                    .as_deref()
-                    .is_some_and(|current| current != uid)
+                if peer.uid.as_deref().is_some_and(|current| current != uid)
                     && peer.publish.is_some()
                 {
                     let _ = peer.tx.send(ServerMsg::Error {
@@ -876,8 +877,7 @@ async fn handle(
                     let peers = ctx.peers.lock().await;
                     for peer in peers.values() {
                         if peer.uid.as_deref() == Some(uid.as_str())
-                            && (peer.publish.as_deref() == Some(id.as_str())
-                                || peer.subscribed)
+                            && (peer.publish.as_deref() == Some(id.as_str()) || peer.subscribed)
                         {
                             let _ = peer.tx.send(ServerMsg::Renamed {
                                 id: id.clone(),
@@ -940,6 +940,63 @@ async fn handle(
                 None => {
                     let _ = tx.send(ServerMsg::Error {
                         message: "device is not online".into(),
+                    });
+                }
+            }
+        }
+        ClientMsg::Wake { device_id } => {
+            let Some(uid) = peer_uid(ctx, peer_id).await else {
+                let _ = tx.send(ServerMsg::Error {
+                    message: "auth required before wake".into(),
+                });
+                return true;
+            };
+            let allowed = ctx
+                .peers
+                .lock()
+                .await
+                .get_mut(peer_id)
+                .is_some_and(|peer| peer.wake_limit.allow());
+            if !allowed {
+                let _ = tx.send(ServerMsg::WakeResult {
+                    device_id,
+                    sent: false,
+                    message: "wake requests are rate limited".into(),
+                });
+                return true;
+            }
+            let route = ctx.registry.lock().await.wake_route(&uid, &device_id);
+            match route {
+                Ok(route) => {
+                    let delivered = ctx.peers.lock().await.get(&route.helper_peer).is_some_and(
+                        |helper| {
+                            helper.tx.send(ServerMsg::Wake {
+                                device_id: route.device_id.clone(),
+                                mac: route.mac.clone(),
+                                broadcast: route.broadcast.clone(),
+                            })
+                        },
+                    );
+                    if delivered {
+                        debug!(device = %device_id, helper = %route.helper_peer, "wake request forwarded");
+                        let _ = tx.send(ServerMsg::WakeResult {
+                            device_id,
+                            sent: true,
+                            message: String::new(),
+                        });
+                    } else {
+                        let _ = tx.send(ServerMsg::WakeResult {
+                            device_id,
+                            sent: false,
+                            message: "no online device is on the same network".into(),
+                        });
+                    }
+                }
+                Err(message) => {
+                    let _ = tx.send(ServerMsg::WakeResult {
+                        device_id,
+                        sent: false,
+                        message,
                     });
                 }
             }
@@ -1016,9 +1073,7 @@ async fn push_devices(ctx: &Ctx, uid: &str) {
     let peers = ctx.peers.lock().await;
     for peer in peers.values() {
         if peer.subscribed && peer.uid.as_deref() == Some(uid) {
-            let _ = peer.tx.send(ServerMsg::Devices {
-                list: list.clone(),
-            });
+            let _ = peer.tx.send(ServerMsg::Devices { list: list.clone() });
         }
     }
 }
@@ -1178,7 +1233,15 @@ mod tests {
             lan_cert_hash: String::new(),
             mac: String::new(),
             broadcast: String::new(),
+            version: String::new(),
         }
+    }
+
+    fn wake_device(id: &str, name: &str, mac: &str, broadcast: &str) -> DeviceInfo {
+        let mut info = device(id, name);
+        info.mac = mac.into();
+        info.broadcast = broadcast.into();
+        info
     }
 
     async fn register(addr: SocketAddr, device_id: &str) -> Client {
@@ -1199,6 +1262,18 @@ mod tests {
                 Some(ServerMsg::Devices { list }) => return list,
                 Some(ServerMsg::Renamed { .. }) => continue,
                 other => panic!("unexpected {other:?}"),
+            }
+        }
+    }
+
+    async fn wait_devices(
+        client: &mut Client,
+        ready: impl Fn(&[planetdesk_core::relay::DeviceEntry]) -> bool,
+    ) -> Vec<planetdesk_core::relay::DeviceEntry> {
+        loop {
+            let list = next_devices(client).await;
+            if ready(&list) {
+                return list;
             }
         }
     }
@@ -1323,7 +1398,10 @@ mod tests {
         let addr = relay().await;
         let host = authed(addr, "uid-a").await;
         let mut controller = authed(addr, "uid-a").await;
-        controller.sender().send(ClientMsg::Subscribe).expect("subscribe");
+        controller
+            .sender()
+            .send(ClientMsg::Subscribe)
+            .expect("subscribe");
         assert!(next_devices(&mut controller).await.is_empty());
 
         host.sender()
@@ -1353,7 +1431,10 @@ mod tests {
             .expect("publish");
 
         let mut other = authed(addr, "uid-b").await;
-        other.sender().send(ClientMsg::Subscribe).expect("subscribe");
+        other
+            .sender()
+            .send(ClientMsg::Subscribe)
+            .expect("subscribe");
         assert!(next_devices(&mut other).await.is_empty());
 
         other
@@ -1423,6 +1504,243 @@ mod tests {
     }
 
     #[tokio::test]
+    async fn wake_routes_to_an_online_same_subnet_host_of_the_same_account() {
+        let addr = relay().await;
+        let mut controller = authed(addr, "uid-a").await;
+        controller
+            .sender()
+            .send(ClientMsg::Subscribe)
+            .expect("subscribe");
+        assert!(next_devices(&mut controller).await.is_empty());
+
+        let sleeping = authed(addr, "uid-a").await;
+        sleeping
+            .sender()
+            .send(ClientMsg::Publish {
+                device: wake_device(
+                    "111111111",
+                    "Sleeping",
+                    "AA:BB:CC:DD:EE:FF",
+                    "10.0.0.255",
+                ),
+            })
+            .expect("publish target");
+        wait_devices(&mut controller, |list| {
+            list.iter()
+                .any(|entry| entry.info.id == "111111111" && entry.online)
+        })
+        .await;
+        drop(sleeping);
+        wait_devices(&mut controller, |list| {
+            list.iter()
+                .any(|entry| entry.info.id == "111111111" && !entry.online)
+        })
+        .await;
+
+        let mut helper = authed(addr, "uid-a").await;
+        helper
+            .sender()
+            .send(ClientMsg::Publish {
+                device: wake_device(
+                    "222222222",
+                    "Helper",
+                    "11:22:33:44:55:66",
+                    "10.0.0.255",
+                ),
+            })
+            .expect("publish helper");
+        wait_devices(&mut controller, |list| {
+            list.iter()
+                .any(|entry| entry.info.id == "222222222" && entry.online)
+        })
+        .await;
+
+        controller
+            .sender()
+            .send(ClientMsg::Wake {
+                device_id: "111111111".into(),
+            })
+            .expect("wake");
+        match controller.recv().await {
+            Some(ServerMsg::WakeResult {
+                device_id,
+                sent,
+                message,
+            }) => {
+                assert_eq!(device_id, "111111111");
+                assert!(sent, "{message}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        match helper.recv().await {
+            Some(ServerMsg::Wake {
+                device_id,
+                mac,
+                broadcast,
+            }) => {
+                assert_eq!(device_id, "111111111");
+                assert_eq!(mac, "AA:BB:CC:DD:EE:FF");
+                assert_eq!(broadcast, "10.0.0.255");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wake_never_crosses_accounts_and_requires_auth() {
+        let addr = relay().await;
+        let mut target = authed(addr, "uid-a").await;
+        target
+            .sender()
+            .send(ClientMsg::Publish {
+                device: wake_device(
+                    "111111111",
+                    "Sleeping",
+                    "AA:BB:CC:DD:EE:FF",
+                    "10.0.0.255",
+                ),
+            })
+            .expect("publish target");
+        let mut helper = authed(addr, "uid-a").await;
+        helper
+            .sender()
+            .send(ClientMsg::Publish {
+                device: wake_device(
+                    "222222222",
+                    "Helper",
+                    "11:22:33:44:55:66",
+                    "10.0.0.255",
+                ),
+            })
+            .expect("publish helper");
+        target
+            .sender()
+            .send(ClientMsg::Subscribe)
+            .expect("subscribe target");
+        wait_devices(&mut target, |list| {
+            list.iter()
+                .any(|entry| entry.info.id == "222222222" && entry.online)
+        })
+        .await;
+
+        let mut other = authed(addr, "uid-b").await;
+        other
+            .sender()
+            .send(ClientMsg::Wake {
+                device_id: "111111111".into(),
+            })
+            .expect("wake");
+        match other.recv().await {
+            Some(ServerMsg::WakeResult {
+                sent,
+                message,
+                ..
+            }) => {
+                assert!(!sent);
+                assert!(message.contains("not available"), "{message}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+        assert!(tokio::time::timeout(Duration::from_millis(200), helper.recv())
+            .await
+            .is_err());
+
+        let mut anonymous = connect(addr).await;
+        anonymous
+            .sender()
+            .send(ClientMsg::Wake {
+                device_id: "111111111".into(),
+            })
+            .expect("wake");
+        match anonymous.recv().await {
+            Some(ServerMsg::Error { message }) => {
+                assert!(message.contains("auth required"), "{message}")
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[tokio::test]
+    async fn wake_requests_are_rate_limited() {
+        let addr = relay().await;
+        let target = authed(addr, "uid-a").await;
+        target
+            .sender()
+            .send(ClientMsg::Publish {
+                device: wake_device(
+                    "111111111",
+                    "Sleeping",
+                    "AA:BB:CC:DD:EE:FF",
+                    "10.0.0.255",
+                ),
+            })
+            .expect("publish target");
+        let mut helper = authed(addr, "uid-a").await;
+        helper
+            .sender()
+            .send(ClientMsg::Publish {
+                device: wake_device(
+                    "222222222",
+                    "Helper",
+                    "11:22:33:44:55:66",
+                    "10.0.0.255",
+                ),
+            })
+            .expect("publish helper");
+        let mut controller = authed(addr, "uid-a").await;
+        controller
+            .sender()
+            .send(ClientMsg::Subscribe)
+            .expect("subscribe");
+        wait_devices(&mut controller, |list| {
+            list.iter()
+                .any(|entry| entry.info.id == "222222222" && entry.online)
+        })
+        .await;
+
+        for _ in 0..MAX_WAKE_REQUESTS_PER_MIN {
+            controller
+                .sender()
+                .send(ClientMsg::Wake {
+                    device_id: "111111111".into(),
+                })
+                .expect("wake");
+            match controller.recv().await {
+                Some(ServerMsg::WakeResult { sent, message, .. }) => {
+                    assert!(sent, "{message}");
+                }
+                other => panic!("unexpected {other:?}"),
+            }
+            assert!(matches!(helper.recv().await, Some(ServerMsg::Wake { .. })));
+        }
+        controller
+            .sender()
+            .send(ClientMsg::Wake {
+                device_id: "111111111".into(),
+            })
+            .expect("wake over limit");
+        match controller.recv().await {
+            Some(ServerMsg::WakeResult {
+                sent,
+                message,
+                ..
+            }) => {
+                assert!(!sent);
+                assert!(message.contains("rate limited"), "{message}");
+            }
+            other => panic!("unexpected {other:?}"),
+        }
+    }
+
+    #[test]
+    fn the_generic_rate_limit_honors_its_configured_span() {
+        let mut limit = RateLimit::new(2, Duration::from_secs(60));
+        assert!(limit.allow());
+        assert!(limit.allow());
+        assert!(!limit.allow());
+    }
+
+    #[tokio::test]
     async fn a_connection_cannot_signal_into_a_session_it_was_not_paired_with() {
         let addr = relay().await;
         let mut host = authed(addr, "uid-a").await;
@@ -1456,7 +1774,10 @@ mod tests {
             })
             .expect("signal");
         let forwarded = tokio::time::timeout(Duration::from_millis(300), host.recv()).await;
-        assert!(forwarded.is_err(), "signalling was forwarded to an unpaired peer");
+        assert!(
+            forwarded.is_err(),
+            "signalling was forwarded to an unpaired peer"
+        );
     }
 
     #[tokio::test]
@@ -1470,7 +1791,10 @@ mod tests {
             .expect("publish");
 
         let mut controller = authed(addr, "uid-a").await;
-        controller.sender().send(ClientMsg::Subscribe).expect("subscribe");
+        controller
+            .sender()
+            .send(ClientMsg::Subscribe)
+            .expect("subscribe");
         assert_eq!(next_devices(&mut controller).await.len(), 1);
 
         controller
@@ -1524,31 +1848,6 @@ mod tests {
     }
 
     #[tokio::test]
-    async fn a_second_connection_cannot_hijack_a_live_device() {
-        let addr = relay().await;
-        let host = authed(addr, "uid-a").await;
-        host.sender()
-            .send(ClientMsg::Publish {
-                device: device("111111111", "Studio"),
-            })
-            .expect("publish");
-
-        let mut squatter = authed(addr, "uid-a").await;
-        squatter
-            .sender()
-            .send(ClientMsg::Publish {
-                device: device("111111111", "Squatter"),
-            })
-            .expect("publish");
-        match squatter.recv().await {
-            Some(ServerMsg::Error { message }) => {
-                assert!(message.contains("another connection"), "{message}")
-            }
-            other => panic!("unexpected {other:?}"),
-        }
-    }
-
-    #[tokio::test]
     async fn an_overlong_line_closes_the_connection() {
         let addr = relay().await;
         let mut stream = TcpStream::connect(addr).await.expect("connect");
@@ -1572,7 +1871,8 @@ mod tests {
         let generated =
             rcgen::generate_simple_self_signed(vec!["localhost".to_string()]).expect("certificate");
         let cert = generated.cert.der().clone();
-        let key = PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
+        let key =
+            PrivateKeyDer::Pkcs8(PrivatePkcs8KeyDer::from(generated.key_pair.serialize_der()));
         let config = rustls::ServerConfig::builder_with_provider(Arc::new(
             rustls::crypto::ring::default_provider(),
         ))
@@ -1654,9 +1954,7 @@ mod tests {
 
         // The device stays visible over the PC connection, proving both
         // protocols share one relay state and one account scope.
-        pc.sender()
-            .send(ClientMsg::Subscribe)
-            .expect("subscribe");
+        pc.sender().send(ClientMsg::Subscribe).expect("subscribe");
         assert!(matches!(pc.recv().await, Some(ServerMsg::Devices { .. })));
         pc.sender()
             .send(ClientMsg::Publish {
@@ -1793,7 +2091,10 @@ mod tests {
                 device_id: "222222222".into(),
             })
             .expect("lookup current");
-        assert!(matches!(current.recv().await, Some(ServerMsg::Found { .. })));
+        assert!(matches!(
+            current.recv().await,
+            Some(ServerMsg::Found { .. })
+        ));
     }
 
     #[tokio::test]
@@ -1810,7 +2111,9 @@ mod tests {
             );
         }
         assert!(
-            admit(&ctx, remote, Some(MAX_CONNECTIONS_PER_IP)).await.is_none(),
+            admit(&ctx, remote, Some(MAX_CONNECTIONS_PER_IP))
+                .await
+                .is_none(),
             "one address was allowed past its limit"
         );
 

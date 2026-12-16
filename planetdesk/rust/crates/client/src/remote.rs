@@ -31,6 +31,12 @@ const CHANNEL_LABEL: &str = "planetdesk";
 /// some networks, so do not hold the offer hostage to it.
 const GATHER_TIMEOUT: Duration = Duration::from_secs(10);
 
+/// How long the offer waits for ICE gathering. Host candidates are ready at
+/// once and Google's STUN answers in a few hundred ms; what is left after this
+/// is usually a dead interface (IPv6, a second SIM) that would otherwise stall
+/// every connection for up to [`GATHER_TIMEOUT`]. Offers carry what was found.
+const OFFER_GATHER_WAIT: Duration = Duration::from_millis(2000);
+
 /// The host answers an offer as soon as it arrives; this is the allowance for a
 /// slow network or a PC that just woke up.
 const ANSWER_TIMEOUT: Duration = Duration::from_secs(60);
@@ -60,6 +66,8 @@ pub struct Credentials {
 /// The opened transport plus the handle that keeps the peer connection alive.
 pub struct Session {
     pub channel: Arc<dyn DataChannel>,
+    /// Unordered, no-retransmit channel for gamepad states.
+    pub input: Arc<dyn DataChannel>,
     pub peer: Arc<dyn PeerConnection>,
     pub session_id: String,
 }
@@ -114,6 +122,7 @@ async fn negotiate(
 
     Ok(Session {
         channel: peer.channel.clone(),
+        input: peer.input.clone(),
         peer: peer.connection.clone(),
         session_id: session_id.to_string(),
     })
@@ -279,6 +288,7 @@ async fn wait_found(conn: &mut relay::Client, stop: &AtomicBool) -> Result<Strin
 struct Peer {
     connection: Arc<dyn PeerConnection>,
     channel: Arc<dyn DataChannel>,
+    input: Arc<dyn DataChannel>,
     gathered: mpsc::Receiver<()>,
     failed: Arc<AtomicBool>,
 }
@@ -309,10 +319,26 @@ impl Peer {
             .create_data_channel(CHANNEL_LABEL, None)
             .await
             .context("create WebRTC data channel")?;
+        // Negotiated out of band (same id on the host), so it needs no OPEN
+        // handshake. A host that predates it never reads it, and says so by
+        // not advertising `features::INPUT_CHANNEL`.
+        let input = connection
+            .create_data_channel(
+                planetdesk_protocol::INPUT_CHANNEL_LABEL,
+                Some(webrtc::data_channel::RTCDataChannelInit {
+                    ordered: false,
+                    max_retransmits: Some(0),
+                    negotiated: Some(planetdesk_protocol::INPUT_CHANNEL_ID),
+                    ..Default::default()
+                }),
+            )
+            .await
+            .context("create WebRTC input channel")?;
 
         Ok(Self {
             connection,
             channel,
+            input,
             gathered: gather_rx,
             failed,
         })
@@ -333,14 +359,16 @@ impl Peer {
             .await
             .context("apply local description")?;
 
+        let gather_started = tokio::time::Instant::now();
         tokio::select! {
-            gathered = tokio::time::timeout(GATHER_TIMEOUT, self.gathered.recv()) => {
+            gathered = tokio::time::timeout(OFFER_GATHER_WAIT, self.gathered.recv()) => {
                 if gathered.is_err() {
-                    warn!("WebRTC ICE gathering did not finish; publishing gathered candidates");
+                    warn!("WebRTC ICE gathering still running; publishing gathered candidates");
                 }
             }
             _ = wait_stop(stop) => bail!("cancelled"),
         }
+        info!(ms = gather_started.elapsed().as_millis() as u64, "ICE gathering for the offer");
         if stop.load(Ordering::Relaxed) {
             bail!("cancelled");
         }

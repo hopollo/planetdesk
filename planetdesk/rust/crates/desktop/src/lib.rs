@@ -10,6 +10,7 @@ mod assist;
 mod audio;
 mod autostart;
 mod gamepad;
+mod github_check;
 mod i18n;
 mod input;
 mod session;

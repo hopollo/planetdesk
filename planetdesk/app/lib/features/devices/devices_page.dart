@@ -10,6 +10,7 @@ import '../../core/theme.dart';
 import '../account/account_page.dart';
 import '../session/session_page.dart';
 import 'desktop_devices_view.dart';
+import 'wake.dart';
 
 /// Device list: the hosts this controller knows about, with status pills and a
 /// one-tap way into a session.
@@ -464,26 +465,46 @@ class _DeviceTile extends StatelessWidget {
                         color: Colors.white54,
                       ),
                     ),
+                    if (hostNeedsUpdate(device.hostVersion)) ...[
+                      const SizedBox(height: 3),
+                      const Text(
+                        'Update PlanetDesk on this PC',
+                        maxLines: 1,
+                        overflow: TextOverflow.ellipsis,
+                        style: TextStyle(
+                          fontSize: 11,
+                          color: Color(0xFFFFB74D),
+                        ),
+                      ),
+                    ],
                   ],
                 ),
               ),
               const SizedBox(width: 6),
               _StatusPill(online: device.online),
-              IconButton(
-                tooltip: 'Connect',
-                onPressed: device.online
-                    ? () {
-                        debugPrint('PD connect tap ${device.address}');
-                        Navigator.of(context).push(
-                          MaterialPageRoute<void>(
-                            builder: (_) => SessionPage(device: device),
-                          ),
-                        );
-                      }
-                    : null,
-                icon: const Icon(Icons.play_circle_fill, size: 30),
-                color: PlanetTheme.accent,
-              ),
+              if (device.canWake)
+                IconButton(
+                  tooltip: 'Wake',
+                  onPressed: () => wakeDevice(context, device),
+                  icon: const Icon(Icons.power_settings_new, size: 28),
+                  color: PlanetTheme.accent,
+                )
+              else
+                IconButton(
+                  tooltip: 'Connect',
+                  onPressed: device.online
+                      ? () {
+                          debugPrint('PD connect tap ${device.address}');
+                          Navigator.of(context).push(
+                            MaterialPageRoute<void>(
+                              builder: (_) => SessionPage(device: device),
+                            ),
+                          );
+                        }
+                      : null,
+                  icon: const Icon(Icons.play_circle_fill, size: 30),
+                  color: PlanetTheme.accent,
+                ),
               PopupMenuButton<String>(
                 tooltip: 'More',
                 padding: EdgeInsets.zero,

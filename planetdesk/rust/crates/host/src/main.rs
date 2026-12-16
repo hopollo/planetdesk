@@ -40,6 +40,8 @@ mod github_update;
 mod i18n;
 mod inject;
 mod mf;
+mod mic;
+mod multi;
 mod net;
 mod privacy;
 mod rendezvous;
@@ -250,7 +252,10 @@ fn main() -> Result<()> {
     // The LAN listener presents a self-signed certificate, so the controller
     // can only trust it by pinning the hash. That hash travels to the phone
     // through the signed-in account, never from the host being dialled.
-    let quic_identity = planetdesk_core::quic::Identity::generate().context("quic identity")?;
+    let quic_identity = planetdesk_core::quic::Identity::load_or_generate(
+        &webtransport::data_dir()?.join("lan-identity.bin"),
+    )
+    .context("quic identity")?;
     let lan_cert_hash = quic_identity.cert_hash.clone();
 
     // Install the bundled virtual display driver on first run, so "Match my
@@ -262,6 +267,11 @@ fn main() -> Result<()> {
                 tracing::warn!(error = %e, "virtual display driver unavailable");
             }
         });
+
+    // Vendor encoders take seconds to start on some machines; build one now so
+    // the first controller does not wait for it.
+    #[cfg(windows)]
+    server::prewarm_encoder(cfg.fps, cfg.bitrate_kbps, &cfg.codec);
 
     // The server owns its own thread so the main thread can pump window
     // messages, which Win32 requires to be the thread that created the window.

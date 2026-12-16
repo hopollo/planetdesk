@@ -641,6 +641,22 @@ impl MfEncoder {
         self.force_keyframe = true;
     }
 
+    /// Changes the CBR target on a running encoder. Returns false when the
+    /// MFT refuses, in which case the caller should build a new one.
+    pub fn set_bitrate(&mut self, bitrate_bps: u32) -> bool {
+        let Ok(codec) = self.transform.cast::<ICodecAPI>() else {
+            return false;
+        };
+        unsafe {
+            codec
+                .SetValue(
+                    &CODECAPI_AVEncCommonMeanBitRate as *const _,
+                    &var_u32(bitrate_bps),
+                )
+                .is_ok()
+        }
+    }
+
     /// The D3D11 device the encoder reads from. Capture must hand over textures
     /// created on this device for the zero-copy path to apply.
     pub fn device(&self) -> Option<ID3D11Device> {

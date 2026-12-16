@@ -26,6 +26,7 @@ const MAX_MESSAGE: usize = 256 * 1024;
 pub struct SettingsView {
     pub allow_remote_control: bool,
     pub allow_file_transfer: bool,
+    pub multi_viewer: bool,
     pub auto_lock: bool,
     pub allow_power_control: bool,
     pub prevent_sleep: bool,
@@ -34,6 +35,8 @@ pub struct SettingsView {
     pub download_dir: String,
     pub language: String,
     pub has_password: bool,
+    /// Automatic update mode: `auto`, `notify` or `off`.
+    pub update_mode: String,
 }
 
 /// A partial update: `None` keeps the value the service already has.
@@ -42,6 +45,7 @@ pub struct SettingsView {
 pub struct SettingsPatch {
     pub allow_remote_control: Option<bool>,
     pub allow_file_transfer: Option<bool>,
+    pub multi_viewer: Option<bool>,
     pub auto_lock: Option<bool>,
     pub allow_power_control: Option<bool>,
     pub prevent_sleep: Option<bool>,
@@ -49,6 +53,8 @@ pub struct SettingsPatch {
     pub allow_remote_boot: Option<bool>,
     pub download_dir: Option<String>,
     pub language: Option<String>,
+    /// Automatic update mode: `auto`, `notify` or `off`.
+    pub update_mode: Option<String>,
     /// Empty string resets to the Windows computer name.
     pub device_name: Option<String>,
 }
@@ -71,6 +77,21 @@ pub struct Status {
     pub assist_code: String,
     pub assist_seconds: u64,
     pub settings: SettingsView,
+    pub update: UpdateView,
+}
+
+/// Background update state reported by the host service.
+#[derive(Debug, Clone, Default, PartialEq, Eq, Serialize, Deserialize)]
+#[serde(default)]
+pub struct UpdateView {
+    /// `idle`, `checking`, `downloading`, `ready`, `installing` or `error`.
+    pub state: String,
+    /// Release version being downloaded or installed.
+    pub version: String,
+    /// Download progress, 0 to 100.
+    pub percent: u8,
+    /// Error detail when `state` is `error`.
+    pub message: String,
 }
 
 #[derive(Debug, Clone, PartialEq, Serialize, Deserialize)]

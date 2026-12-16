@@ -125,6 +125,10 @@ class DeviceSync {
   /// Drops a PC from the account registry.
   bool forget(String id) => _relay?.forget(id) ?? false;
 
+  /// Asks the relay to wake a sleeping PC through another online PC of this
+  /// account on the same subnet.
+  bool wake(String id) => _relay?.wake(id) ?? false;
+
   void stop() {
     _pollTimer?.cancel();
     _pollTimer = null;
@@ -200,6 +204,9 @@ class DeviceSync {
           // certificate that can no longer match.
           lanCertHash: _text(info['lan_cert_hash']),
           lastSeen: _text(raw['last_seen']),
+          hostVersion: _text(info['version']),
+          mac: _text(info['mac']),
+          broadcast: _text(info['broadcast']),
           tags: const ['cloud'],
         );
       } catch (e) {

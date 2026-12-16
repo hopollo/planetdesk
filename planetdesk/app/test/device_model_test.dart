@@ -37,4 +37,37 @@ void main() {
     expect(restored.toJson().containsKey('lanCertHash'), isFalse);
   });
 
+  test('hostVersion round-trips through storage', () {
+    final device = Device(
+      id: 'host-1',
+      name: 'Studio',
+      os: 'windows',
+      online: true,
+      hostVersion: '0.1.14',
+    );
+
+    final restored = Device.fromJson(device.toJson());
+
+    expect(restored.hostVersion, '0.1.14');
+    expect(hostNeedsUpdate(restored.hostVersion), isFalse);
+  });
+
+  test('missing or old host versions need an update', () {
+    expect(hostNeedsUpdate(null), isFalse);
+    expect(hostNeedsUpdate(''), isFalse);
+    expect(hostNeedsUpdate('   '), isFalse);
+    expect(hostNeedsUpdate('0.1.13'), isTrue);
+    expect(hostNeedsUpdate('0.1.9'), isTrue);
+    expect(hostNeedsUpdate('0.0.99'), isTrue);
+    expect(hostNeedsUpdate('not-a-version'), isTrue);
+  });
+
+  test('current or newer host versions are accepted', () {
+    expect(hostNeedsUpdate(kMinHostVersion), isFalse);
+    expect(hostNeedsUpdate('0.1.15'), isFalse);
+    expect(hostNeedsUpdate('0.2.0'), isFalse);
+    expect(hostNeedsUpdate('1.0.0'), isFalse);
+    expect(hostNeedsUpdate('v0.1.14'), isFalse);
+  });
+
 }

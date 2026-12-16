@@ -142,13 +142,7 @@ pub fn encode_audio(rate: u32, channels: u16, flags: u16, payload: &[u8]) -> Byt
 }
 
 /// Appends one audio frame to an existing buffer.
-pub fn encode_audio_into(
-    out: &mut BytesMut,
-    rate: u32,
-    channels: u16,
-    flags: u16,
-    payload: &[u8],
-) {
+pub fn encode_audio_into(out: &mut BytesMut, rate: u32, channels: u16, flags: u16, payload: &[u8]) {
     let body_len = 8 + payload.len();
     out.reserve(5 + body_len);
     out.put_u8(KIND_AUDIO);

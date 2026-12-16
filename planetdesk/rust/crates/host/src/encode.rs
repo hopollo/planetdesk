@@ -253,6 +253,15 @@ impl VideoEncoder {
         }
     }
 
+    /// Retargets the bitrate of a running encoder; false if unsupported.
+    #[cfg(windows)]
+    pub fn set_bitrate(&mut self, bitrate_bps: u32) -> bool {
+        match &mut self.inner {
+            EncoderImpl::Mf(e) => e.set_bitrate(bitrate_bps),
+            EncoderImpl::Software(_) => false,
+        }
+    }
+
     /// The D3D11 device the hardware encoder reads from, when there is one.
     #[cfg(windows)]
     pub fn device(&self) -> Option<windows::Win32::Graphics::Direct3D11::ID3D11Device> {

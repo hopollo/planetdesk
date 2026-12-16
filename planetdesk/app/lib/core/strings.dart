@@ -92,6 +92,16 @@ class PdStrings {
       _t('Block remote input', 'Bloquer les entrées distantes');
   String get notSupportedByHost =>
       _t('Not supported by this host', 'Non pris en charge par cet hôte');
+  String get viewOnly => _t('View only', 'Lecture seule');
+  String get requestControl =>
+      _t('Request control', 'Demander le contrôle');
+  String get controlRequested =>
+      _t('Request sent', 'Demande envoyée');
+  String controlWants(String name) => name.trim().isEmpty
+      ? _t('A viewer wants control', 'Un spectateur demande le contrôle')
+      : _t('$name wants control', '$name demande le contrôle');
+  String get accept => _t('Accept', 'Accepter');
+  String get decline => _t('Decline', 'Refuser');
   String get audio => _t('Audio', 'Audio');
   String get soundBody =>
       _t('Stream the PC system audio', 'Diffuser le son du PC');

@@ -31,8 +31,26 @@ impl Drop for Shield {
 /// While it is on, the PC's speakers are muted too; the loopback capture still
 /// streams the sound to the controller. The previous mute state is restored.
 pub fn set_enabled(enabled: bool) -> Result<bool> {
+    set_enabled_with_input(enabled, false)
+}
+
+/// Turns the privacy screen on or off, optionally also blocking keyboard and
+/// mouse input at the PC. Remote input still works: the host injects it from
+/// the same thread that called `BlockInput`. Idempotent.
+pub fn set_enabled_with_input(enabled: bool, block_input: bool) -> Result<bool> {
     let state = set_shield(enabled)?;
+    let blocked = crate::inject::set_block_input(enabled && block_input);
     speakers::set_privacy(state);
+    if let Err(e) = blocked {
+        // Keep the two toggles atomic: if the screen went up but input could
+        // not be blocked, take the screen back down instead of leaving a
+        // half-applied privacy state.
+        if enabled {
+            let _ = set_shield(false);
+            speakers::set_privacy(false);
+        }
+        return Err(anyhow::anyhow!("local input block failed: {e}"));
+    }
     Ok(state)
 }
 
@@ -263,19 +281,72 @@ mod imp {
 
 /// Speaker mute for the privacy screen. Endpoint mute is applied after the
 /// mix that WASAPI loopback reads, so the stream keeps its sound.
+///
+/// Some drivers mute before the loopback tap instead, which silences the
+/// stream too. The mute is checked against the stream's level and undone on
+/// those PCs: the controller hearing the PC matters more than a silent PC.
 pub mod speakers {
+    use std::sync::atomic::{AtomicBool, AtomicU64, Ordering};
     use std::sync::Mutex;
+    use std::time::Duration;
 
     /// `Some(previous mute)` while privacy owns the mute.
     static SAVED: Mutex<Option<bool>> = Mutex::new(None);
+    /// Milliseconds since start when the stream last carried real sound.
+    static LAST_LOUD_MS: AtomicU64 = AtomicU64::new(0);
+    /// Bumped on every toggle so a stale check never undoes a newer one.
+    static GENERATION: AtomicU64 = AtomicU64::new(0);
+    /// Set once muting was seen to silence the stream on this PC.
+    static MUTE_SILENCES_STREAM: AtomicBool = AtomicBool::new(false);
+
+    /// Below this an i16 sample is treated as silence (dither, noise floor).
+    const LOUD: i16 = 64;
+    /// How long after the mute the stream must still carry sound.
+    const CHECK_AFTER: Duration = Duration::from_millis(1500);
+
+    fn now_ms() -> u64 {
+        static START: std::sync::OnceLock<std::time::Instant> = std::sync::OnceLock::new();
+        START
+            .get_or_init(std::time::Instant::now)
+            .elapsed()
+            .as_millis() as u64
+            + 1
+    }
+
+    /// Fed by the audio sender with every captured chunk.
+    pub fn note_level(pcm: &[i16]) {
+        if pcm.iter().any(|s| s.unsigned_abs() > LOUD as u16) {
+            LAST_LOUD_MS.store(now_ms(), Ordering::Relaxed);
+        }
+    }
+
+    fn loud_within(ms: u64) -> bool {
+        let last = LAST_LOUD_MS.load(Ordering::Relaxed);
+        last != 0 && now_ms().saturating_sub(last) <= ms
+    }
+
+    /// True when sound before the mute and silence after it point at a
+    /// driver that mutes the loopback too.
+    pub(crate) fn mute_silenced(loud_before: bool, loud_after: bool) -> bool {
+        loud_before && !loud_after
+    }
 
     pub fn set_privacy(on: bool) {
+        let generation = GENERATION.fetch_add(1, Ordering::SeqCst) + 1;
         let mut saved = SAVED.lock().unwrap();
         if on && saved.is_none() {
+            if MUTE_SILENCES_STREAM.load(Ordering::Relaxed) {
+                tracing::info!("privacy: speakers left on, muting silences the stream on this PC");
+                return;
+            }
+            let loud_before = loud_within(1000);
             match imp::set_mute(true) {
                 Ok(prev) => {
                     *saved = Some(prev);
                     tracing::info!("privacy: PC speakers muted");
+                    if loud_before {
+                        std::thread::spawn(move || verify_mute(generation));
+                    }
                 }
                 Err(e) => tracing::warn!(error = %e, "privacy: cannot mute the speakers"),
             }
@@ -288,10 +359,41 @@ pub mod speakers {
         }
     }
 
+    /// Undoes the mute when the stream went silent with it.
+    fn verify_mute(generation: u64) {
+        std::thread::sleep(CHECK_AFTER);
+        if !mute_silenced(true, loud_within(CHECK_AFTER.as_millis() as u64 - 500)) {
+            return;
+        }
+        let mut saved = SAVED.lock().unwrap();
+        if GENERATION.load(Ordering::SeqCst) != generation {
+            return;
+        }
+        if let Some(prev) = saved.take() {
+            MUTE_SILENCES_STREAM.store(true, Ordering::Relaxed);
+            tracing::warn!("privacy: muting the speakers silenced the stream; speakers restored");
+            if let Err(e) = imp::set_mute(prev) {
+                tracing::warn!(error = %e, "privacy: cannot restore the speakers");
+            }
+        }
+    }
+
+    #[cfg(test)]
+    mod tests {
+        #[test]
+        fn only_sound_turned_to_silence_counts_as_a_broken_mute() {
+            assert!(super::mute_silenced(true, false));
+            assert!(!super::mute_silenced(true, true));
+            assert!(!super::mute_silenced(false, false));
+        }
+    }
+
     #[cfg(windows)]
     pub mod imp {
         use windows::Win32::Media::Audio::Endpoints::IAudioEndpointVolume;
-        use windows::Win32::Media::Audio::{eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator};
+        use windows::Win32::Media::Audio::{
+            eConsole, eRender, IMMDeviceEnumerator, MMDeviceEnumerator,
+        };
         use windows::Win32::System::Com::{
             CoCreateInstance, CoInitializeEx, CoUninitialize, CLSCTX_ALL, COINIT_MULTITHREADED,
         };

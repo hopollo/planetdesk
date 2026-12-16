@@ -23,9 +23,10 @@ use crate::update as updater;
 pub use tools::ToolTab;
 use tools::Tools;
 
-const TEXT: Color32 = Color32::from_rgb(232, 236, 255);
-const MUTED: Color32 = Color32::from_rgb(138, 147, 178);
+const TEXT: Color32 = Color32::from_rgb(236, 244, 255);
+const MUTED: Color32 = Color32::from_rgb(140, 160, 200);
 const RED: Color32 = Color32::from_rgb(240, 130, 130);
+const GOLD: Color32 = Color32::from_rgb(255, 183, 77);
 
 /// What the client thread has for this frame. The frame is taken out of the
 /// shared slot so its pixel buffer can become a texture without a second copy.
@@ -33,6 +34,12 @@ struct Snapshot {
     connected: bool,
     replaced: bool,
     updating: bool,
+    view_only: bool,
+    handed_over: bool,
+    control_pending: bool,
+    control_request_id: u64,
+    control_request: String,
+    control_message: String,
     host_version: String,
     can_self_update: bool,
     update_offer: Option<planetdesk_client::UpdateOffer>,
@@ -402,6 +409,110 @@ impl SessionView {
         self.update_prompt_ui(ctx, lang);
         self.update_overlay_ui(ctx, lang);
         self.update_toast_ui(ctx, lang);
+        self.control_ui(ctx, snapshot, lang);
+    }
+
+    /// View-only badge and request button, the controller's handover prompt,
+    /// and the last control result message. Draws over every tab.
+    fn control_ui(&mut self, ctx: &egui::Context, snapshot: &Snapshot, lang: Lang) {
+        if snapshot.view_only && !snapshot.handed_over {
+            let top = if self.fullscreen { 56.0 } else { 52.0 };
+            let mut request = false;
+            egui::Area::new(egui::Id::new("pd-view-only"))
+                .anchor(egui::Align2::RIGHT_TOP, egui::vec2(-12.0, top))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_black_alpha(225))
+                        .corner_radius(10.0)
+                        .inner_margin(egui::Margin::symmetric(12, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(tr(lang, Key::ViewOnly))
+                                        .size(13.0)
+                                        .strong()
+                                        .color(GOLD),
+                                );
+                                if snapshot.control_pending {
+                                    ui.label(
+                                        RichText::new(tr(lang, Key::ControlRequested))
+                                            .size(12.0)
+                                            .color(MUTED),
+                                    );
+                                } else if ui
+                                    .button(tr(lang, Key::RequestControl))
+                                    .clicked()
+                                {
+                                    request = true;
+                                }
+                            });
+                        });
+                });
+            if request {
+                self.client.request_control();
+            }
+        }
+
+        if snapshot.control_request_id > 0 {
+            let name = snapshot.control_request.trim();
+            let text = if name.is_empty() {
+                tr(lang, Key::ControlRequestAnonymous).to_string()
+            } else {
+                fill(tr(lang, Key::ControlRequestWants), name)
+            };
+            let mut answer: Option<bool> = None;
+            egui::Modal::new(egui::Id::new("pd-control-request")).show(ctx, |ui| {
+                ui.set_max_width(380.0);
+                ui.label(
+                    RichText::new(text)
+                        .size(16.0)
+                        .strong()
+                        .color(TEXT),
+                );
+                ui.add_space(10.0);
+                ui.horizontal(|ui| {
+                    if ui.button(tr(lang, Key::Decline)).clicked() {
+                        answer = Some(false);
+                    }
+                    if ui.button(tr(lang, Key::Accept)).clicked() {
+                        answer = Some(true);
+                    }
+                });
+            });
+            if let Some(accept) = answer {
+                self.client
+                    .respond_control(snapshot.control_request_id, accept);
+            }
+        }
+
+        if !snapshot.control_message.is_empty() {
+            let mut dismiss = false;
+            egui::Area::new(egui::Id::new("pd-control-message"))
+                .anchor(egui::Align2::CENTER_TOP, egui::vec2(0.0, 56.0))
+                .order(egui::Order::Foreground)
+                .show(ctx, |ui| {
+                    egui::Frame::new()
+                        .fill(egui::Color32::from_black_alpha(225))
+                        .corner_radius(8.0)
+                        .inner_margin(egui::Margin::symmetric(14, 8))
+                        .show(ui, |ui| {
+                            ui.horizontal(|ui| {
+                                ui.label(
+                                    RichText::new(&snapshot.control_message)
+                                        .size(13.0)
+                                        .color(TEXT),
+                                );
+                                if ui.small_button(tr(lang, Key::Close)).clicked() {
+                                    dismiss = true;
+                                }
+                            });
+                        });
+                });
+            if dismiss {
+                self.client.clear_control_message();
+            }
+        }
     }
 
     fn update_prompt_ui(&mut self, ctx: &egui::Context, lang: Lang) {
@@ -589,6 +700,12 @@ impl SessionView {
             connected: shared.connected,
             replaced: shared.replaced,
             updating: shared.updating,
+            view_only: shared.view_only,
+            handed_over: shared.handed_over,
+            control_pending: shared.control_pending,
+            control_request_id: shared.control_request_id,
+            control_request: shared.control_request.clone(),
+            control_message: shared.control_message.clone(),
             host_version: shared.host_version.clone(),
             can_self_update: shared.can_self_update,
             update_offer: shared.update_offer.clone(),

@@ -13,8 +13,8 @@ use planetdesk_client::Client;
 
 use crate::i18n::{fill, tr, Key, Lang};
 
-const TEXT: Color32 = Color32::from_rgb(232, 236, 255);
-const MUTED: Color32 = Color32::from_rgb(138, 147, 178);
+const TEXT: Color32 = Color32::from_rgb(236, 244, 255);
+const MUTED: Color32 = Color32::from_rgb(140, 160, 200);
 const RED: Color32 = Color32::from_rgb(240, 130, 130);
 const MAX_TABS: usize = 5;
 const MAX_BUFFER: usize = 240_000;

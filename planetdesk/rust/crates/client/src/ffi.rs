@@ -74,6 +74,9 @@ pub extern "C" fn pd_start_remote(
         id_token: read(id_token),
     };
     let usable = !creds.uid.is_empty() && !creds.device_id.is_empty() && !creds.id_token.is_empty();
+    if usable && crate::auth_token().is_none() {
+        crate::set_auth_token(&creds.id_token);
+    }
     Box::into_raw(Box::new(Client::start_with_remote(
         addr.to_string(),
         usable.then_some(creds),
@@ -108,6 +111,9 @@ pub extern "C" fn pd_device_dial(
         id_token: read_string(id_token),
     };
     let usable = !creds.uid.is_empty() && !creds.device_id.is_empty() && !creds.id_token.is_empty();
+    if usable && crate::auth_token().is_none() {
+        crate::set_auth_token(&creds.id_token);
+    }
     Box::into_raw(Box::new(Client::start_with_remote(
         addr.to_string(),
         usable.then_some(creds),
@@ -206,6 +212,16 @@ pub extern "C" fn pd_devices_forget(list: *mut DeviceList, id: *const c_char) ->
         return 0;
     };
     i32::from(list.forget(&read_string(id)))
+}
+
+/// Asks the relay to wake a sleeping device through another online host of the
+/// same account on its LAN. Returns 1 when the request was queued.
+#[no_mangle]
+pub extern "C" fn pd_devices_wake(list: *mut DeviceList, id: *const c_char) -> i32 {
+    let Some(list) = (unsafe { list.as_ref() }) else {
+        return 0;
+    };
+    i32::from(list.wake(&read_string(id)))
 }
 
 /// Stops the subscription and releases the handle.
@@ -441,6 +457,42 @@ pub extern "C" fn pd_audio_control(client: *mut Client, enabled: i32) -> i32 {
     }
 }
 
+/// Starts recording the session to the MP4 file at `path`.
+/// Returns 1 when started, 0 when it could not start, -1 on bad arguments.
+#[no_mangle]
+pub extern "C" fn pd_recording_start(client: *mut Client, path: *const c_char) -> i32 {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return -1;
+    };
+    if path.is_null() {
+        return -1;
+    }
+    let Ok(path) = unsafe { CStr::from_ptr(path) }.to_str() else {
+        return -1;
+    };
+    if path.trim().is_empty() {
+        return -1;
+    }
+    match client.recording().start(path.to_string()) {
+        Ok(()) => 1,
+        Err(_) => 0,
+    }
+}
+
+/// Stops recording and finalizes the MP4. Returns 1 when a file was written,
+/// 0 when nothing was recording, and -1 when finalizing failed.
+#[no_mangle]
+pub extern "C" fn pd_recording_stop(client: *mut Client) -> i32 {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return -1;
+    };
+    match client.recording().stop() {
+        Ok(Some(_)) => 1,
+        Ok(None) => 0,
+        Err(_) => -1,
+    }
+}
+
 /// Minimal JSON string escaping for status payloads.
 fn json_string(s: &str) -> String {
     let mut out = String::with_capacity(s.len() + 2);
@@ -531,6 +583,7 @@ pub extern "C" fn pd_status(client: *mut Client, buf: *mut c_char, cap: usize) -
     }
     let client = unsafe { &*client };
     let shared = client.shared();
+    let recording = client.recording().status();
     let guard = crate::lock_shared(&shared);
     let displays: Vec<String> = guard
         .stats
@@ -550,12 +603,15 @@ pub extern "C" fn pd_status(client: *mut Client, buf: *mut c_char, cap: usize) -
         })
         .collect();
     let json = format!(
-        "{{\"connected\":{},\"transport\":{},\"schedule_active\":{},\"schedule_deadline_unix_s\":{},\"schedule_action\":{},\"fps\":{:.1},\"kbps\":{},\"rtt_ms\":{:.2},\"frames\":{},\"width\":{},\"height\":{},\"display_index\":{},\"displays\":[{}],\"virtual_active\":{},\"virtual_supported\":{},\"virtual_error\":{},\"cursor_x\":{:.4},\"cursor_y\":{:.4},\"caps_lock\":{},\"num_lock\":{},\"scroll_lock\":{},\"clipboard_rev\":{},\"clipboard\":{},\"clipboard_image_rev\":{},\"clipboard_image_len\":{},\"clipboard_files_rev\":{},\"audio_rate\":{},\"audio_channels\":{},\"audio_chunks\":{},\"audio_rms\":{:.0},\"file_list\":{},\"file_chunk\":{},\"file_written\":{},\"file_lists\":{},\"file_rx\":{},\"file_tx\":{},\"file_chunks\":{},\"file_writes\":{},\"decoder\":{},\"hw_decode\":{},\"video_w\":{},\"video_h\":{},\"dropped\":{},\"error\":{}}}",
+        "{{\"connected\":{},\"transport\":{},\"schedule_active\":{},\"schedule_deadline_unix_s\":{},\"schedule_action\":{},\"mic_supported\":{},\"mic_ready\":{},\"mic_error\":{},\"fps\":{:.1},\"kbps\":{},\"rtt_ms\":{:.2},\"frames\":{},\"width\":{},\"height\":{},\"display_index\":{},\"displays\":[{}],\"virtual_active\":{},\"virtual_supported\":{},\"virtual_error\":{},\"cursor_x\":{:.4},\"cursor_y\":{:.4},\"caps_lock\":{},\"num_lock\":{},\"scroll_lock\":{},\"clipboard_rev\":{},\"clipboard\":{},\"clipboard_image_rev\":{},\"clipboard_image_len\":{},\"clipboard_files_rev\":{},\"audio_rate\":{},\"audio_channels\":{},\"audio_chunks\":{},\"audio_rms\":{:.0},\"file_list\":{},\"file_chunk\":{},\"file_written\":{},\"file_lists\":{},\"file_rx\":{},\"file_tx\":{},\"file_chunks\":{},\"file_writes\":{},\"decoder\":{},\"hw_decode\":{},\"video_w\":{},\"video_h\":{},\"dropped\":{},\"recording\":{},\"recording_path\":{},\"recording_error\":{},\"recording_secs\":{:.1},\"error\":{},\"view_only\":{},\"handed_over\":{},\"control_pending\":{},\"control_request_id\":{},\"control_request\":{},\"control_message\":{}}}",
         guard.connected,
         json_string(&guard.stats.transport),
         guard.stats.schedule_active,
         guard.stats.schedule_deadline_unix_s,
         guard.stats.schedule_action,
+        guard.stats.mic_supported,
+        guard.stats.mic_ready,
+        json_string(&guard.stats.mic_error),
         guard.stats.fps,
         guard.stats.kbps,
         guard.stats.rtt_ms(),
@@ -631,10 +687,20 @@ pub extern "C" fn pd_status(client: *mut Client, buf: *mut c_char, cap: usize) -
         guard.video_w,
         guard.video_h,
         guard.stats.dropped,
+        recording.active,
+        json_string(&recording.path),
+        json_string(&recording.error),
+        recording.elapsed_secs,
         match guard.error.as_ref() {
             Some(e) => format!("\"{}\"", crate::public_error(e).replace('"', "'")),
             None => "null".to_string(),
-        }
+        },
+        guard.view_only,
+        guard.handed_over,
+        guard.control_pending,
+        guard.control_request_id,
+        json_string(&guard.control_request),
+        json_string(&guard.control_message)
     );
     let bytes = json.as_bytes();
     if bytes.len() + 1 > cap {
@@ -764,6 +830,26 @@ pub extern "C" fn pd_scroll(client: *mut Client, dx: i32, dy: i32) -> i32 {
     }
 }
 
+/// Sends `len` samples of 48 kHz mono 16-bit microphone PCM. `len == 0`
+/// (or a null pointer) stops the microphone on the host.
+#[no_mangle]
+pub extern "C" fn pd_mic_audio(client: *mut Client, pcm: *const i16, len: usize) -> i32 {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return -1;
+    };
+    let ok = if pcm.is_null() || len == 0 {
+        client.mic_stop()
+    } else {
+        let samples = unsafe { std::slice::from_raw_parts(pcm, len) };
+        client.mic_pcm(samples)
+    };
+    if ok {
+        0
+    } else {
+        -2
+    }
+}
+
 /// Sends one physical gamepad snapshot: XInput button bitmask, 0..255
 /// triggers, -32768..32767 stick axes and the virtual pad index.
 #[no_mangle]
@@ -796,6 +882,35 @@ pub extern "C" fn pd_gamepad(
     } else {
         0
     }
+}
+
+/// Asks the host for input control while connected as a view-only viewer.
+#[no_mangle]
+pub extern "C" fn pd_request_control(client: *mut Client) -> i32 {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return -1;
+    };
+    i32::from(client.request_control())
+}
+
+/// Accepts or declines a viewer's handover request. `request_id` 0 means the
+/// prompt currently shown in `pd_status`.
+#[no_mangle]
+pub extern "C" fn pd_respond_control(client: *mut Client, request_id: u64, accept: i32) -> i32 {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return -1;
+    };
+    i32::from(client.respond_control(request_id, accept != 0))
+}
+
+/// Dismisses the last control result message shown to the user.
+#[no_mangle]
+pub extern "C" fn pd_clear_control_message(client: *mut Client) -> i32 {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return -1;
+    };
+    client.clear_control_message();
+    1
 }
 
 /// Live capture reconfiguration used by the quality and fps steppers.
@@ -1133,13 +1248,14 @@ pub extern "C" fn pd_file_take(client: *mut Client, out: *mut u8, cap: usize) ->
     chunk.data.len() as i32
 }
 
-/// Blanks (or restores) the host's physical screen.
+/// Blanks (or restores) the host's physical screen. `block_input` also blocks
+/// keyboard and mouse input at the PC while the screen is blanked.
 #[no_mangle]
-pub extern "C" fn pd_privacy_screen(client: *mut Client, enabled: i32) -> i32 {
+pub extern "C" fn pd_privacy_screen(client: *mut Client, enabled: i32, block_input: i32) -> i32 {
     let Some(client) = (unsafe { client.as_ref() }) else {
         return -1;
     };
-    if client.set_privacy_screen(enabled != 0) {
+    if client.set_privacy_screen_with_input(enabled != 0, block_input != 0) {
         1
     } else {
         0

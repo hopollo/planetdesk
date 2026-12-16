@@ -22,17 +22,20 @@ use crate::i18n::{fill, tr, Key, Lang};
 use crate::session::{SessionView, ToolTab};
 use crate::tray::{Event as TrayEvent, Tray};
 
-const ACCENT: Color32 = Color32::from_rgb(94, 156, 255);
-const ACCENT_DIM: Color32 = Color32::from_rgb(34, 52, 88);
-const SIDEBAR: Color32 = Color32::from_rgb(14, 20, 36);
-const CARD: Color32 = Color32::from_rgb(20, 28, 48);
-const BORDER: Color32 = Color32::from_rgb(38, 50, 76);
-const TEXT: Color32 = Color32::from_rgb(232, 236, 255);
-const MUTED: Color32 = Color32::from_rgb(138, 147, 178);
+// Palette taken from the logo: planet blues (#3070E0, #40A0FF, #2050C0) and
+// the ice white of the ring, over a deep navy.
+const ACCENT: Color32 = Color32::from_rgb(64, 160, 255);
+const ACCENT_STRONG: Color32 = Color32::from_rgb(48, 112, 224);
+const ACCENT_DIM: Color32 = Color32::from_rgb(28, 58, 128);
+const SIDEBAR: Color32 = Color32::from_rgb(12, 20, 40);
+const CARD: Color32 = Color32::from_rgb(18, 30, 58);
+const BORDER: Color32 = Color32::from_rgb(36, 56, 100);
+const TEXT: Color32 = Color32::from_rgb(236, 244, 255);
+const MUTED: Color32 = Color32::from_rgb(140, 160, 200);
 const GREEN: Color32 = Color32::from_rgb(88, 214, 141);
 const GREY: Color32 = Color32::from_rgb(94, 102, 128);
 
-const BACKGROUND: Color32 = Color32::from_rgb(8, 12, 24);
+const BACKGROUND: Color32 = Color32::from_rgb(8, 14, 30);
 
 #[derive(Clone, Copy, PartialEq, Eq, Debug)]
 enum Page {
@@ -151,6 +154,8 @@ pub struct PlanetDeskApp {
 impl PlanetDeskApp {
     pub fn new(cc: &eframe::CreationContext<'_>, minimized: bool) -> Self {
         apply_theme(&cc.egui_ctx);
+        #[cfg(windows)]
+        dark_title_bar(cc);
         let (tx, rx) = channel();
         let smoke = std::env::var_os("PLANETDESK_DESKTOP_SMOKE").is_some();
         let mut app = Self {
@@ -372,6 +377,13 @@ impl PlanetDeskApp {
                             self.notice = None;
                         }
                         AccountOutcome::Listed(devices) => {
+                            // A list only arrives for a signed-in account. If a
+                            // passing read failure showed "signed out" earlier,
+                            // this is where the window catches up.
+                            if self.signed_in_email.is_none() {
+                                self.signed_in_email =
+                                    account::load_session().map(|session| session.email);
+                            }
                             self.account_devices = devices;
                             self.account_error = None;
                         }
@@ -934,6 +946,12 @@ impl PlanetDeskApp {
                     patch.allow_file_transfer = Some(settings.allow_file_transfer);
                 }
                 if ui
+                    .checkbox(&mut settings.multi_viewer, tr(self.lang, Key::MultiViewer))
+                    .changed()
+                {
+                    patch.multi_viewer = Some(settings.multi_viewer);
+                }
+                if ui
                     .checkbox(&mut settings.auto_lock, tr(self.lang, Key::AutoLock))
                     .changed()
                 {
@@ -1105,6 +1123,79 @@ impl PlanetDeskApp {
                 }
             });
 
+        ui.add_space(12.0);
+        let (current_mode, update) = match self.local.status.as_ref() {
+            Some(status) => (
+                if status.settings.update_mode.is_empty() {
+                    "auto".to_string()
+                } else {
+                    status.settings.update_mode.clone()
+                },
+                Some(status.update.clone()),
+            ),
+            None => ("auto".to_string(), None),
+        };
+        let mut selected = current_mode.as_str();
+        let mut mode_changed = false;
+        egui::Frame::new()
+            .fill(CARD)
+            .stroke(Stroke::new(1.0_f32, BORDER))
+            .corner_radius(CornerRadius::same(12))
+            .inner_margin(Margin::same(16))
+            .show(ui, |ui| {
+                ui.set_width(ui.available_width());
+                ui.label(
+                    RichText::new("Updates")
+                        .size(13.0)
+                        .strong(),
+                );
+                ui.add_space(6.0);
+                ui.radio_value(
+                    &mut selected,
+                    "auto",
+                    "Automatic (install when no controller session is active)",
+                );
+                ui.radio_value(&mut selected, "notify", "Notify me (download only)");
+                ui.radio_value(&mut selected, "off", "Off");
+                mode_changed = selected != current_mode.as_str();
+                ui.add_space(8.0);
+                match &update {
+                    Some(update) => {
+                        let color = if update.state == "error" { ACCENT } else { MUTED };
+                        ui.label(
+                            RichText::new(update_status_text(update))
+                                .size(12.0)
+                                .color(color),
+                        );
+                        if update.state == "downloading" {
+                            ui.add(
+                                egui::ProgressBar::new(update.percent as f32 / 100.0)
+                                    .show_percentage(),
+                            );
+                        }
+                    }
+                    None => {
+                        ui.label(
+                            RichText::new("Service not reachable")
+                                .size(12.0)
+                                .color(MUTED),
+                        );
+                    }
+                }
+            });
+        if mode_changed {
+            let mode = selected.to_string();
+            if let Some(status) = self.local.status.as_mut() {
+                status.settings.update_mode = mode.clone();
+            }
+            self.request_local(planetdesk_ipc::Request::SetSettings {
+                patch: planetdesk_ipc::SettingsPatch {
+                    update_mode: Some(mode),
+                    ..Default::default()
+                },
+            });
+        }
+
         ui.add_space(18.0);
         ui.label(
             RichText::new(fill(tr(self.lang, Key::Version), env!("CARGO_PKG_VERSION")))
@@ -1137,15 +1228,20 @@ impl eframe::App for PlanetDeskApp {
                 }
             }
         }
+        // Started in the tray: stay hidden until the user opens it from the
+        // tray (or a second launch asks to show). A time limit here let a
+        // slow first frame at logon (> 5 s) leave the window open. Without a
+        // tray icon there is no way back, so show it then.
         if self.stay_hidden {
-            if self.started.elapsed() < Duration::from_secs(5) {
+            if self.tray.is_some() {
                 ctx.send_viewport_cmd(egui::ViewportCommand::Visible(false));
             } else {
                 self.stay_hidden = false;
+                ctx.send_viewport_cmd(egui::ViewportCommand::Visible(true));
             }
         }
 
-        if self.page == Page::ThisDevice
+        if matches!(self.page, Page::ThisDevice | Page::Settings)
             && !self.local.busy
             && !self.local.polling
             && self
@@ -1213,6 +1309,9 @@ impl eframe::App for PlanetDeskApp {
         if self.tray.is_some() {
             ctx.request_repaint_after(Duration::from_millis(250));
         }
+        if matches!(self.page, Page::ThisDevice | Page::Settings) {
+            ctx.request_repaint_after(Duration::from_millis(500));
+        }
 
         // Closing the X keeps the tray alive, matching the host setting. Quit
         // from the tray sets `quitting` first.
@@ -1267,6 +1366,44 @@ fn nav_button(ui: &mut egui::Ui, lang: Lang, key: Key, page: &mut Page, target: 
 fn section(ui: &mut egui::Ui, text: &str) {
     ui.label(RichText::new(text).size(11.0).color(MUTED).strong());
     ui.add_space(2.0);
+}
+
+fn update_status_text(update: &planetdesk_ipc::UpdateView) -> String {
+    match update.state.as_str() {
+        "checking" => "Checking for updates...".to_string(),
+        "downloading" => {
+            if update.version.is_empty() {
+                format!("Downloading update... {}%", update.percent)
+            } else {
+                format!(
+                    "Downloading update {}... {}%",
+                    update.version, update.percent
+                )
+            }
+        }
+        "ready" => {
+            if update.version.is_empty() {
+                "Update ready".to_string()
+            } else {
+                format!("Update {} ready", update.version)
+            }
+        }
+        "installing" => {
+            if update.version.is_empty() {
+                "Installing update...".to_string()
+            } else {
+                format!("Installing update {}...", update.version)
+            }
+        }
+        "error" => {
+            if update.message.is_empty() {
+                "Update failed".to_string()
+            } else {
+                format!("Update failed: {}", update.message)
+            }
+        }
+        _ => "Up to date".to_string(),
+    }
 }
 
 /// Google Play page of the Android app (package `com.hopollo.planetdesk`).
@@ -1326,29 +1463,65 @@ fn notice_banner(ui: &mut egui::Ui, text: &str) {
         });
 }
 
+/// Dark Windows title bar so the frame matches the app on a light system theme.
+#[cfg(windows)]
+fn dark_title_bar(cc: &eframe::CreationContext<'_>) {
+    use raw_window_handle::{HasWindowHandle, RawWindowHandle};
+    use windows::Win32::Foundation::HWND;
+    use windows::Win32::Graphics::Dwm::{DwmSetWindowAttribute, DWMWA_USE_IMMERSIVE_DARK_MODE};
+    let Ok(handle) = cc.window_handle() else {
+        return;
+    };
+    let RawWindowHandle::Win32(h) = handle.as_raw() else {
+        return;
+    };
+    let on: i32 = 1;
+    unsafe {
+        let _ = DwmSetWindowAttribute(
+            HWND(h.hwnd.get() as *mut _),
+            DWMWA_USE_IMMERSIVE_DARK_MODE,
+            &on as *const i32 as *const _,
+            std::mem::size_of::<i32>() as u32,
+        );
+    }
+}
+
 fn apply_theme(ctx: &egui::Context) {
+    // The app is dark only. Without forcing the theme, a light Windows theme
+    // made egui use its light widgets (white buttons, grey headings).
+    ctx.set_theme(egui::Theme::Dark);
     let mut visuals = egui::Visuals::dark();
     visuals.panel_fill = BACKGROUND;
     visuals.window_fill = CARD;
-    visuals.extreme_bg_color = Color32::from_rgb(10, 15, 28);
-    visuals.faint_bg_color = Color32::from_rgb(24, 33, 55);
+    visuals.window_stroke = Stroke::new(1.0_f32, BORDER);
+    visuals.extreme_bg_color = Color32::from_rgb(8, 14, 30);
+    visuals.faint_bg_color = Color32::from_rgb(22, 36, 68);
     visuals.override_text_color = Some(TEXT);
     visuals.widgets.noninteractive.bg_fill = CARD;
+    visuals.widgets.noninteractive.weak_bg_fill = CARD;
+    visuals.widgets.noninteractive.bg_stroke = Stroke::new(1.0_f32, BORDER);
     visuals.widgets.noninteractive.fg_stroke = Stroke::new(1.0_f32, MUTED);
-    visuals.widgets.inactive.bg_fill = Color32::from_rgb(28, 38, 62);
-    visuals.widgets.inactive.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    visuals.widgets.hovered.bg_fill = Color32::from_rgb(40, 56, 92);
-    visuals.widgets.hovered.fg_stroke = Stroke::new(1.0_f32, TEXT);
-    visuals.widgets.active.bg_fill = ACCENT_DIM;
-    visuals.selection.bg_fill = ACCENT_DIM;
-    visuals.selection.stroke = Stroke::new(1.0_f32, ACCENT);
+    for (w, fill) in [
+        (&mut visuals.widgets.inactive, Color32::from_rgb(26, 44, 86)),
+        (&mut visuals.widgets.hovered, Color32::from_rgb(36, 64, 126)),
+        (&mut visuals.widgets.active, ACCENT_STRONG),
+        (&mut visuals.widgets.open, Color32::from_rgb(26, 44, 86)),
+    ] {
+        w.bg_fill = fill;
+        w.weak_bg_fill = fill;
+        w.bg_stroke = Stroke::new(1.0_f32, BORDER);
+        w.fg_stroke = Stroke::new(1.0_f32, TEXT);
+    }
+    visuals.widgets.hovered.bg_stroke = Stroke::new(1.0_f32, ACCENT);
+    visuals.selection.bg_fill = ACCENT_STRONG;
+    visuals.selection.stroke = Stroke::new(1.0_f32, TEXT);
     visuals.hyperlink_color = ACCENT;
-    ctx.set_visuals(visuals);
+    ctx.set_visuals_of(egui::Theme::Dark, visuals);
 
-    let mut style = (*ctx.style()).clone();
-    style.spacing.item_spacing = egui::vec2(8.0, 8.0);
-    style.spacing.button_padding = egui::vec2(12.0, 6.0);
-    ctx.set_style(style);
+    ctx.all_styles_mut(|style| {
+        style.spacing.item_spacing = egui::vec2(8.0, 8.0);
+        style.spacing.button_padding = egui::vec2(12.0, 6.0);
+    });
 }
 
 /// Wakes the list thread: a sign-in, a sign-out or a rename makes its current
@@ -1623,5 +1796,29 @@ mod tests {
         let mut app = app_for_test();
         app.lan_devices = vec![lan("Studio", "10.0.0.5:47820")];
         assert!(app.cards().is_empty());
+    }
+
+    #[test]
+    fn update_status_text_covers_progress_and_errors() {
+        let updating = planetdesk_ipc::UpdateView {
+            state: "downloading".into(),
+            version: "0.2.0".into(),
+            percent: 42,
+            message: String::new(),
+        };
+        assert_eq!(
+            update_status_text(&updating),
+            "Downloading update 0.2.0... 42%"
+        );
+        let failed = planetdesk_ipc::UpdateView {
+            state: "error".into(),
+            message: "hash mismatch".into(),
+            ..Default::default()
+        };
+        assert_eq!(update_status_text(&failed), "Update failed: hash mismatch");
+        assert_eq!(
+            update_status_text(&planetdesk_ipc::UpdateView::default()),
+            "Up to date"
+        );
     }
 }

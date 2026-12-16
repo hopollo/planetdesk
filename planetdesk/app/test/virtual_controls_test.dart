@@ -365,7 +365,7 @@ void main() {
     expect(events, ['29:1', '46:1', '46:0', '29:0']);
   });
 
-  testWidgets('trigger control reports analog travel', (tester) async {
+  testWidgets('trigger control pulls fully on touch and eases off upward', (tester) async {
     final pads = <List<int>>[];
     final store = _storeWith([
       padTriggerControl(
@@ -394,11 +394,16 @@ void main() {
       tester.getCenter(find.byKey(const ValueKey('vc-control-rt'))),
     );
     await tester.pump();
+    // Any touch is a full pull, so a quick tap always registers in games.
+    expect(pads.last[3], 255);
+
+    final box = tester.getRect(find.byKey(const ValueKey('vc-control-rt')));
+    await gesture.moveTo(Offset(box.center.dx, box.center.dy - box.height / 2));
+    await tester.pump();
     final half = pads.last[3];
     expect(half, greaterThan(100));
     expect(half, lessThan(160));
 
-    final box = tester.getRect(find.byKey(const ValueKey('vc-control-rt')));
     await gesture.moveTo(Offset(box.center.dx, box.bottom + 10));
     await tester.pump();
     expect(pads.last[3], 255);

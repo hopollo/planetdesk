@@ -51,7 +51,24 @@ pub mod features {
     pub const AUDIO_OPUS: u64 = 1 << 14;
     /// This build can hand its installer to the peer and apply one received.
     pub const UPDATE: u64 = 1 << 15;
+    /// The host reads gamepad states from the unordered input data channel
+    /// ([`INPUT_CHANNEL_ID`](crate::INPUT_CHANNEL_ID)), dropping stale ones by
+    /// envelope `seq`.
+    pub const INPUT_CHANNEL: u64 = 1 << 16;
+    /// The host plays controller microphone packets (`MicAudio`) into a
+    /// virtual Windows microphone.
+    pub const MIC: u64 = 1 << 17;
+    /// The host can admit additional view-only connections and relay a
+    /// control handover request to the active controller.
+    pub const MULTI_VIEWER: u64 = 1 << 18;
 }
+
+/// SCTP stream id of the unordered, no-retransmit WebRTC data channel that
+/// carries gamepad states. Negotiated out of band: both peers create it with
+/// this id, so no in-band OPEN message can be lost on it.
+pub const INPUT_CHANNEL_ID: u16 = 7;
+/// Label of that channel (informational, both sides create it themselves).
+pub const INPUT_CHANNEL_LABEL: &str = "planetdesk-input";
 
 /// Annotation bodies, built in one place so the controller and the host always
 /// agree on field meaning. Stroke coordinates are normalized 0..1 of the

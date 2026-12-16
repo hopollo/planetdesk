@@ -223,8 +223,25 @@ pub fn load_session() -> Option<Session> {
 }
 
 pub fn load_session_from(path: &Path) -> Option<Session> {
-    let text = std::fs::read_to_string(path).ok()?;
-    let mut session: Session = serde_json::from_str(&text).ok()?;
+    // The host service refreshes this file from another process. A read that
+    // lands on its replace can fail once; only a missing file means signed out.
+    let mut session: Session = {
+        let mut attempt = 0;
+        loop {
+            let parsed = std::fs::read_to_string(path)
+                .map_err(|e| e.kind() == std::io::ErrorKind::NotFound)
+                .and_then(|text| serde_json::from_str::<Session>(&text).map_err(|_| false));
+            match parsed {
+                Ok(session) => break session,
+                Err(true) => return None,
+                Err(false) if attempt >= 4 => return None,
+                Err(false) => {
+                    attempt += 1;
+                    std::thread::sleep(std::time::Duration::from_millis(50));
+                }
+            }
+        }
+    };
     // Sessions written before the avatar existed have no picture claim; the ID
     // token still carries one while it is valid.
     if session.picture.is_empty() {

@@ -79,7 +79,15 @@ mod win {
             let height = frame.height();
             let mut scratch = Vec::new();
             let bgra = {
-                let buf = frame.buffer()?;
+                let buf = match frame.buffer() {
+                    Ok(buf) => buf,
+                    Err(e) => {
+                        // A game switching displays or a transient DWM surface
+                        // error must not end the whole capture session.
+                        tracing::debug!(error = %e, "capture frame unavailable, skipping");
+                        return Ok(());
+                    }
+                };
                 // Drops row padding so the encoder sees a packed BGRA image.
                 buf.as_nopadding_buffer(&mut scratch).to_vec()
             };

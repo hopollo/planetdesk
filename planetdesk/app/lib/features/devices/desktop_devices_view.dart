@@ -5,6 +5,7 @@ import '../../core/account.dart';
 import '../../core/models.dart';
 import '../../core/strings.dart';
 import '../../core/theme.dart';
+import 'wake.dart';
 
 /// Desktop home shell: a left sidebar with
 /// "Remote access" and "Remote assistance" sections, and device cards with
@@ -568,6 +569,15 @@ class _DesktopDeviceCard extends StatelessWidget {
                 overflow: TextOverflow.ellipsis,
                 style: const TextStyle(fontSize: 12, color: Colors.white54),
               ),
+              if (hostNeedsUpdate(device.hostVersion)) ...[
+                const SizedBox(height: 3),
+                const Text(
+                  'Update PlanetDesk on this PC',
+                  maxLines: 1,
+                  overflow: TextOverflow.ellipsis,
+                  style: TextStyle(fontSize: 11, color: Color(0xFFFFB74D)),
+                ),
+              ],
             ],
           ),
         ),
@@ -576,6 +586,14 @@ class _DesktopDeviceCard extends StatelessWidget {
     final actions = Row(
       mainAxisSize: MainAxisSize.min,
       children: [
+        if (device.canWake) ...[
+          OutlinedButton.icon(
+            onPressed: () => wakeDevice(context, device),
+            icon: const Icon(Icons.power_settings_new, size: 18),
+            label: const Text('Wake'),
+          ),
+          const SizedBox(width: 6),
+        ],
         Tooltip(
           message: 'Connect',
           child: FilledButton.icon(

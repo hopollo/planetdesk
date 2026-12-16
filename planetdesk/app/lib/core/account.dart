@@ -211,10 +211,13 @@ class Account extends ChangeNotifier {
   }
 
   /// A valid ID token, refreshing in place when it is close to expiring.
-  Future<String?> idToken() async {
+  ///
+  /// [forceRefresh] fetches a new token even if the cached one still looks
+  /// valid, for when the host or relay has already rejected it.
+  Future<String?> idToken({bool forceRefresh = false}) async {
     final session = _session;
     if (session == null) return null;
-    if (!session.isExpired) return session.idToken;
+    if (!forceRefresh && !session.isExpired) return session.idToken;
     try {
       final fresh = await _refreshed(session);
       await _apply(fresh);

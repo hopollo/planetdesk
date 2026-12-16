@@ -48,8 +48,8 @@ impl KeySet {
         }
         let mut keys = HashMap::with_capacity(certs.len());
         for (kid, pem) in certs {
-            let (modulus, exponent) = rsa_components_from_cert(&pem)
-                .map_err(|e| format!("signing key {kid}: {e}"))?;
+            let (modulus, exponent) =
+                rsa_components_from_cert(&pem).map_err(|e| format!("signing key {kid}: {e}"))?;
             keys.insert(kid, (b64url(&modulus), b64url(&exponent)));
         }
         Ok(Self { keys })
@@ -57,7 +57,8 @@ impl KeySet {
 
     #[cfg(test)]
     pub fn insert_b64(&mut self, kid: impl Into<String>, modulus: &str, exponent: &str) {
-        self.keys.insert(kid.into(), (modulus.into(), exponent.into()));
+        self.keys
+            .insert(kid.into(), (modulus.into(), exponent.into()));
     }
 }
 
@@ -68,7 +69,9 @@ fn b64url(bytes: &[u8]) -> String {
 fn rsa_components_from_cert(pem_text: &str) -> Result<(Vec<u8>, Vec<u8>), String> {
     let (_, pem) = x509_parser::pem::parse_x509_pem(pem_text.as_bytes())
         .map_err(|e| format!("bad PEM: {e}"))?;
-    let cert = pem.parse_x509().map_err(|e| format!("bad certificate: {e}"))?;
+    let cert = pem
+        .parse_x509()
+        .map_err(|e| format!("bad certificate: {e}"))?;
     match cert
         .tbs_certificate
         .subject_pki
@@ -105,8 +108,8 @@ pub fn verify_with_keys(token: &str, project: &str, keys: &KeySet) -> Result<Str
     validation.set_audience(&[project]);
     validation.set_issuer(&[format!("https://securetoken.google.com/{project}")]);
     validation.leeway = 30;
-    let data = decode::<Claims>(token, &key, &validation)
-        .map_err(|e| format!("token rejected: {e}"))?;
+    let data =
+        decode::<Claims>(token, &key, &validation).map_err(|e| format!("token rejected: {e}"))?;
     let uid = data.claims.sub.trim().to_string();
     if uid.is_empty() {
         return Err("token has no subject".into());
@@ -148,7 +151,11 @@ impl Verifier {
         // refetch at most once a minute, otherwise judge with what we have.
         if let Ok(mut last) = self.last_fetch.lock() {
             if last.is_some_and(|t| t.elapsed() < Duration::from_secs(60)) {
-                let keys = self.cache.lock().ok().and_then(|c| c.as_ref().map(|(k, _)| k.clone()));
+                let keys = self
+                    .cache
+                    .lock()
+                    .ok()
+                    .and_then(|c| c.as_ref().map(|(k, _)| k.clone()));
                 return match keys {
                     Some(keys) => verify_with_keys(token, &self.project, &keys),
                     None => Err("signing keys unavailable, retry later".into()),
@@ -185,7 +192,10 @@ fn fetch_keys(url: &str) -> Result<(KeySet, Duration), String> {
     let body = response
         .into_string()
         .map_err(|e| format!("read signing keys: {e}"))?;
-    Ok((KeySet::from_x509_json(&body)?, max_age.max(Duration::from_secs(60))))
+    Ok((
+        KeySet::from_x509_json(&body)?,
+        max_age.max(Duration::from_secs(60)),
+    ))
 }
 
 /// `public, max-age=20401, must-revalidate` -> 20401.

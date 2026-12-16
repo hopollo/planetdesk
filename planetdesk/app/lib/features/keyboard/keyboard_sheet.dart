@@ -13,11 +13,20 @@ import 'keybinds.dart';
 /// * **Keybinds** - saved key combinations with a title (Ctrl + Shift + G...).
 ///   Tap to send, long-press to edit or delete, "+" to create one.
 class KeyboardSheet extends StatefulWidget {
-  const KeyboardSheet({super.key, required this.onKey, required this.onClose});
+  const KeyboardSheet({
+    super.key,
+    required this.onKey,
+    required this.onClose,
+    this.onTabChanged,
+  });
 
   /// Called for every key transition with the PC set-1 scancode.
   final void Function(int scancode, bool down) onKey;
   final VoidCallback onClose;
+
+  /// Told which tab is shown, so the host page does not mistake the phone
+  /// keyboard hiding for the Keys/Keybinds tabs as the user dismissing it.
+  final ValueChanged<int>? onTabChanged;
 
   @override
   State<KeyboardSheet> createState() => _KeyboardSheetState();
@@ -224,6 +233,7 @@ class _KeyboardSheetState extends State<KeyboardSheet> {
     return TextButton(
       onPressed: () {
         setState(() => _tab = index);
+        widget.onTabChanged?.call(index);
         // The phone keyboard only shows on its own tab; the
         // other tabs take its place instead of stacking on top of it.
         if (index == 0) {

@@ -15,8 +15,8 @@ use planetdesk_client::{Client, FileEntry};
 
 use crate::i18n::{fill, tr, Key, Lang};
 
-const TEXT: Color32 = Color32::from_rgb(232, 236, 255);
-const MUTED: Color32 = Color32::from_rgb(138, 147, 178);
+const TEXT: Color32 = Color32::from_rgb(236, 244, 255);
+const MUTED: Color32 = Color32::from_rgb(140, 160, 200);
 const RED: Color32 = Color32::from_rgb(240, 130, 130);
 const GREEN: Color32 = Color32::from_rgb(88, 214, 141);
 const CHUNK: usize = 128 * 1024;
@@ -627,8 +627,8 @@ impl FilePanel {
         // ---- Transfer bar ----
         ui.add_space(8.0);
         egui::Frame::new()
-            .fill(Color32::from_rgb(15, 21, 36))
-            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 76)))
+            .fill(Color32::from_rgb(12, 20, 40))
+            .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(36, 56, 100)))
             .corner_radius(egui::CornerRadius::same(8))
             .inner_margin(egui::Margin::same(8))
             .show(ui, |ui| {
@@ -744,8 +744,8 @@ fn file_table(
 ) -> Option<Row> {
     let mut result = None;
     egui::Frame::new()
-        .fill(Color32::from_rgb(15, 21, 36))
-        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 76)))
+        .fill(Color32::from_rgb(12, 20, 40))
+        .stroke(egui::Stroke::new(1.0_f32, Color32::from_rgb(36, 56, 100)))
         .corner_radius(egui::CornerRadius::same(8))
         .inner_margin(egui::Margin::same(4))
         .show(ui, |ui| {
@@ -780,7 +780,7 @@ fn file_table(
             painter.hline(
                 header.x_range(),
                 header.bottom(),
-                egui::Stroke::new(1.0_f32, Color32::from_rgb(38, 50, 76)),
+                egui::Stroke::new(1.0_f32, Color32::from_rgb(36, 56, 100)),
             );
 
             egui::ScrollArea::vertical()
@@ -861,13 +861,13 @@ fn table_row(
             painter.rect_filled(
                 rect,
                 egui::CornerRadius::same(4),
-                Color32::from_rgb(44, 70, 128),
+                Color32::from_rgb(48, 112, 224),
             );
         } else if response.hovered() {
             painter.rect_filled(
                 rect,
                 egui::CornerRadius::same(4),
-                Color32::from_rgb(28, 37, 60),
+                Color32::from_rgb(26, 44, 86),
             );
         }
         let icon = egui::Rect::from_center_size(

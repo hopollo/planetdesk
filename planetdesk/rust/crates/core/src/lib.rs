@@ -2,6 +2,7 @@
 
 pub mod discovery;
 pub mod frame;
+pub mod github;
 pub mod input;
 pub mod packet;
 pub mod quic;

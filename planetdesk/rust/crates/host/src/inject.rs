@@ -5,39 +5,58 @@
 //! position. Gamepads use ViGEmBus later.
 
 use planetdesk_protocol::{InputGamepad, InputKey, InputPointer, InputTouch};
+use std::sync::mpsc::{self, Receiver, Sender};
+use std::sync::Mutex;
 
 pub fn pointer(ev: &InputPointer) {
-    crate::desktop::attach_input_desktop();
-    if ev.relative {
-        imp::pointer_relative(ev.move_dx, ev.move_dy, ev.buttons);
+    let action = if ev.relative {
+        Action::PointerRelative {
+            dx: ev.move_dx,
+            dy: ev.move_dy,
+            buttons: ev.buttons,
+        }
     } else {
-        imp::pointer(ev.x, ev.y, ev.buttons, ev.absolute);
-    }
+        Action::Pointer {
+            x: ev.x,
+            y: ev.y,
+            buttons: ev.buttons,
+            absolute: ev.absolute,
+        }
+    };
+    let _ = send(action);
 }
 
 /// Relative game-mouse motion, in mouse units. `dx`/`dy` are deltas, so the
 /// host sends a bare MOVE and a pointer-locked FPS camera turns instead of the
 /// cursor snapping to a normalized position.
 pub fn pointer_relative(dx: i32, dy: i32, buttons: u32) {
-    crate::desktop::attach_input_desktop();
-    imp::pointer_relative(dx, dy, buttons);
+    let _ = send(Action::PointerRelative { dx, dy, buttons });
 }
 
 pub fn touch(ev: &InputTouch) {
-    crate::desktop::attach_input_desktop();
     // Single-finger events map to a pointer with the left button held.
     if let Some(p) = ev.points.first() {
         let down = ev.action == 0 || ev.action == 1;
-        imp::pointer(p.x, p.y, if down { 1 } else { 0 }, true);
+        let _ = send(Action::Pointer {
+            x: p.x,
+            y: p.y,
+            buttons: if down { 1 } else { 0 },
+            absolute: true,
+        });
     }
     if ev.wheel != 0 {
-        imp::scroll(0, ev.wheel * 120);
+        let _ = send(Action::Scroll {
+            dx: 0,
+            dy: ev.wheel * 120,
+        });
     }
 }
 
 pub fn key(ev: &InputKey) {
-    crate::desktop::attach_input_desktop();
-    imp::key(ev.scancode, ev.down);
+    let _ = send(Action::Key {
+        scancode: ev.scancode,
+        down: ev.down,
+    });
 }
 
 /// A key event whose scancode carries this bit is a Unicode code point in the
@@ -55,8 +74,177 @@ pub fn gamepad_reset() {
 }
 
 pub fn scroll(dx: i32, dy: i32) {
+    let _ = send(Action::Scroll { dx, dy });
+}
+
+/// Sends a Windows shortcut chord through the input worker.
+pub fn chord(modifiers: &[u8], key: u8) {
+    let _ = send(Action::Chord {
+        modifiers: modifiers.to_vec(),
+        key,
+    });
+}
+
+/// Taps one virtual key through the input worker.
+pub fn tap_key(vk: u8) {
+    let _ = send(Action::TapKey(vk));
+}
+
+/// Wakes a sleeping display with a one-pixel pointer move.
+pub fn jiggle_pointer() {
+    let _ = send(Action::JigglePointer);
+}
+
+/// Blocks or unblocks local keyboard and mouse input. The call runs on the
+/// same long-lived worker thread that injects remote input: Windows only lets
+/// the thread that called `BlockInput` keep sending input while it is blocked.
+/// The system unblocks input on its own if this thread exits or the process
+/// crashes.
+pub fn set_block_input(enabled: bool) -> Result<bool, String> {
+    let (reply_tx, reply_rx) = mpsc::channel();
+    if !send(Action::BlockInput {
+        enabled,
+        reply: reply_tx,
+    }) {
+        return Err("input worker unavailable".to_string());
+    }
+    reply_rx
+        .recv_timeout(std::time::Duration::from_secs(2))
+        .map_err(|_| "input worker did not answer".to_string())?
+}
+
+enum Action {
+    Pointer {
+        x: f32,
+        y: f32,
+        buttons: u32,
+        absolute: bool,
+    },
+    PointerRelative {
+        dx: i32,
+        dy: i32,
+        buttons: u32,
+    },
+    Key {
+        scancode: u32,
+        down: bool,
+    },
+    Scroll {
+        dx: i32,
+        dy: i32,
+    },
+    Chord {
+        modifiers: Vec<u8>,
+        key: u8,
+    },
+    TapKey(u8),
+    JigglePointer,
+    BlockInput {
+        enabled: bool,
+        reply: Sender<Result<bool, String>>,
+    },
+}
+
+static WORKER: Mutex<Option<Sender<Action>>> = Mutex::new(None);
+
+fn send(action: Action) -> bool {
+    let mut slot = WORKER.lock().unwrap();
+    let mut action = action;
+    for _ in 0..2 {
+        if let Some(sender) = slot.as_ref() {
+            match sender.send(action) {
+                Ok(()) => return true,
+                Err(mpsc::SendError(returned)) => action = returned,
+            }
+        }
+        let (sender, receiver) = mpsc::channel();
+        match std::thread::Builder::new()
+            .name("pd-input".into())
+            .spawn(move || worker(receiver))
+        {
+            Ok(_) => *slot = Some(sender),
+            Err(e) => {
+                tracing::warn!(error = %e, "cannot start the input worker");
+                return false;
+            }
+        }
+    }
+    false
+}
+
+fn worker(receiver: Receiver<Action>) {
+    let mut blocked = false;
+    while let Ok(action) = receiver.recv() {
+        match action {
+            Action::Pointer {
+                x,
+                y,
+                buttons,
+                absolute,
+            } => {
+                inject_pointer(x, y, buttons, absolute);
+            }
+            Action::PointerRelative { dx, dy, buttons } => {
+                crate::desktop::attach_input_desktop();
+                imp::pointer_relative(dx, dy, buttons);
+            }
+            Action::Key { scancode, down } => {
+                crate::desktop::attach_input_desktop();
+                imp::key(scancode, down);
+            }
+            Action::Scroll { dx, dy } => {
+                crate::desktop::attach_input_desktop();
+                imp::scroll(dx, dy);
+            }
+            Action::Chord { modifiers, key } => {
+                crate::desktop::attach_input_desktop();
+                imp::chord(&modifiers, key);
+            }
+            Action::TapKey(vk) => {
+                crate::desktop::attach_input_desktop();
+                imp::tap_key(vk);
+            }
+            Action::JigglePointer => {
+                crate::desktop::attach_input_desktop();
+                imp::jiggle_pointer();
+            }
+            Action::BlockInput { enabled, reply } => {
+                crate::desktop::attach_input_desktop();
+                let result = apply_block_input(&mut blocked, enabled);
+                let _ = reply.send(result);
+            }
+        }
+    }
+    if blocked {
+        // The blocking thread is exiting; the system would unblock input on
+        // its own, but release explicitly first.
+        let _ = imp::block_input(false);
+    }
+}
+
+fn inject_pointer(x: f32, y: f32, buttons: u32, absolute: bool) {
     crate::desktop::attach_input_desktop();
-    imp::scroll(dx, dy);
+    imp::pointer(x, y, buttons, absolute);
+}
+
+fn apply_block_input(blocked: &mut bool, enabled: bool) -> Result<bool, String> {
+    if *blocked == enabled {
+        return Ok(*blocked);
+    }
+    if enabled {
+        imp::block_input(true)?;
+        *blocked = true;
+        tracing::info!("local keyboard and mouse input blocked");
+        Ok(true)
+    } else {
+        if let Err(e) = imp::block_input(false) {
+            tracing::warn!(error = %e, "cannot unblock local input");
+        } else {
+            tracing::info!("local keyboard and mouse input released");
+        }
+        *blocked = false;
+        Ok(false)
+    }
 }
 
 /// Where the host pointer is, as a fraction of the primary display. The phone
@@ -180,6 +368,7 @@ mod imp {
             data: isize,
         ) -> i32;
         fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
+        fn BlockInput(block: i32) -> i32;
     }
 
     const MOUSEEVENTF_LEFTDOWN: u32 = 0x0002;
@@ -205,6 +394,47 @@ mod imp {
     const KEYEVENTF_KEYUP: u32 = 0x0002;
 
     static LAST_BUTTONS: AtomicU32 = AtomicU32::new(0);
+
+    /// Blocks or unblocks local keyboard and mouse input on the calling thread.
+    pub fn block_input(enabled: bool) -> Result<(), String> {
+        // SAFETY: BlockInput takes a single Boolean flag.
+        let ok = unsafe { BlockInput(if enabled { 1 } else { 0 }) } != 0;
+        if ok {
+            Ok(())
+        } else {
+            Err(std::io::Error::last_os_error().to_string())
+        }
+    }
+
+    pub fn chord(modifiers: &[u8], key: u8) {
+        // SAFETY: plain key events, same as the system action path used before.
+        unsafe {
+            for m in modifiers {
+                keybd_event(*m, 0, 0, 0);
+            }
+            keybd_event(key, 0, 0, 0);
+            keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
+            for m in modifiers.iter().rev() {
+                keybd_event(*m, 0, KEYEVENTF_KEYUP, 0);
+            }
+        }
+    }
+
+    pub fn tap_key(vk: u8) {
+        // SAFETY: plain key down/up pair.
+        unsafe {
+            keybd_event(vk, 0, 0, 0);
+            keybd_event(vk, 0, KEYEVENTF_KEYUP, 0);
+        }
+    }
+
+    pub fn jiggle_pointer() {
+        // SAFETY: relative one-pixel moves and back.
+        unsafe {
+            mouse_event(MOUSEEVENTF_MOVE, 1, 0, 0, 0);
+            mouse_event(MOUSEEVENTF_MOVE, -1, 0, 0, 0);
+        }
+    }
 
     fn apply_buttons(buttons: u32) {
         let last = LAST_BUTTONS.load(Ordering::Relaxed);
@@ -383,4 +613,10 @@ mod imp {
     }
     pub fn set_target_rect(_x: i32, _y: i32, _w: i32, _h: i32) {}
     pub fn set_display_index(_index: u32) {}
+    pub fn block_input(_enabled: bool) -> Result<(), String> {
+        Err("local input blocking is only implemented on Windows".to_string())
+    }
+    pub fn chord(_modifiers: &[u8], _key: u8) {}
+    pub fn tap_key(_vk: u8) {}
+    pub fn jiggle_pointer() {}
 }

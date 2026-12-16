@@ -156,6 +156,11 @@ mod imp {
                 .with_context(|| format!("write {}", path.display()))?;
         }
         if find_driver_instance().is_ok() {
+            // Already installed: make sure no virtual monitor survives a
+            // reboot or a crashed session. It only exists while a session asks.
+            if added_cell().lock().map(|g| g.is_none()).unwrap_or(false) {
+                set_device_enabled(false)?;
+            }
             return Ok(());
         }
         let dir = std::path::PathBuf::from(

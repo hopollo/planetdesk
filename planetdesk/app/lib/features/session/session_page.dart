@@ -12,8 +12,10 @@ import 'package:flutter/services.dart';
 import '../keyboard/keyboard_sheet.dart';
 
 import '../../core/audio_sink.dart';
+import '../../core/account.dart';
 import '../../core/device_store.dart';
 import '../../core/gamepad.dart';
+import '../../core/mic_source.dart';
 import '../../core/host_files.dart';
 import '../../core/models.dart';
 import '../../core/native_client.dart';
@@ -110,6 +112,10 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   bool _controlCenterOpen = false;
   bool _desktopFullscreen = false;
   bool _showStatsOverlay = false;
+  static const MethodChannel _dropChannel = MethodChannel('planetdesk/drop');
+  bool _dropBusy = false;
+  bool _recording = false;
+  bool _recordingBusy = false;
 
   /// Desktop builds are already sitting at a real mouse and keyboard, so the
   /// touch overlays are noise and input comes straight from the PC.
@@ -130,6 +136,11 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
 
   /// Host virtual monitor matching this device's screen. Free feature.
   bool _virtualDisplayEnabled = false;
+
+  /// Phone microphone streamed to the PC, played into VB-CABLE there.
+  final MicSource _mic = MicSource();
+  bool _micOn = false;
+  String _micNote = '';
   static const bool _autoVirtualDisplay = false;
 
   /// Whether the default (auto) decision has been made for this session.
@@ -145,6 +156,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   final ValueNotifier<Offset?> _mouseCentre = ValueNotifier(null);
 
   bool _privacyScreen = false;
+  bool _blockLocalInput = false;
   int _clipRevision = 0;
   bool _clipPrimed = false;
   int _clipImageRevision = 0;
@@ -280,9 +292,14 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     // keyboard, leaving what is above it (the text already typed) in view.
     final centreY = box.height * 0.75;
     final focusY = base.top + _typingFocusY * base.height;
+    // toLocal maps y to centre + (y - centre) * scale + pan, so this pan puts
+    // the clicked row exactly on centreY. (Scaling the whole gap pushed rows
+    // in the middle of the screen down under the keyboard.)
+    final mid = box.height / 2;
+    final rowPan = Offset(0, centreY - mid - (focusY - mid) * scale);
     var next = RemoteViewTransform(
       scale: scale,
-      pan: Offset(0, (centreY - focusY) * scale),
+      pan: rowPan,
     ).clamped(box, image);
     // Rows near the bottom (the taskbar) would otherwise leave the last
     // slice of the picture under the phone keyboard. Pin the picture's
@@ -292,7 +309,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     if (next.viewRect(box, image).bottom > box.height + 0.5) {
       final pinned = RemoteViewTransform(
         scale: scale,
-        pan: Offset(0, (centreY - focusY) * scale),
+        pan: rowPan,
       ).bottomPinned(box, image);
       final rowY = pinned.toLocal(
         Offset(0.5, _typingFocusY),
@@ -320,7 +337,11 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   double _lastImeInset = 0;
   Timer? _imeCloseTimer;
 
+  /// Tab shown in the key strip; only tab 0 uses the phone keyboard.
+  int _keyboardTab = 0;
+
   void _setKeyboardOpen(bool open) {
+    _keyboardTab = 0;
     if (open) _typingFocusY = (_lastClick ?? _cursor).dy.clamp(0.0, 1.0);
     setState(() => _keyboardOpen = open);
   }
@@ -343,6 +364,14 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   NativeSession? _session;
   GamepadInput? _gamepad;
   String? _nativeError;
+
+  /// How long the first picture may take before the page stops spinning.
+  static const _connectTimeout = Duration(seconds: 10);
+  Timer? _connectTimer;
+
+  /// Set when no picture arrived within [_connectTimeout]. The session keeps
+  /// trying, so a late picture still replaces the error by itself.
+  bool _connectTimedOut = false;
 
   /// Stream error reported in [NativeSession.stats], with the sign-in flag.
   /// A record has value equality, so the video only rebuilds when it changes.
@@ -372,6 +401,9 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     if (_desktop) {
       WidgetsBinding.instance.addObserver(this);
       _desktopFocus.addListener(_onDesktopFocusChanged);
+      if (Platform.isWindows) {
+        _dropChannel.setMethodCallHandler(_handleDropCall);
+      }
       // Windows keeps Win and Alt+Tab for itself; the hook hands them to us.
       try {
         NativeSession.startDesktopHotkeys();
@@ -417,10 +449,34 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     }
   }
 
+  /// Shows "Could not reach the PC" when no picture came in time. A PC that
+  /// is already linked but still starting its encoder (slow GPUs take 5-10 s)
+  /// gets [_linkedGrace] more before the page gives up on it.
+  void _armConnectTimer(NativeSession session, Duration wait) {
+    _connectTimer?.cancel();
+    _connectTimer = Timer(wait, () {
+      if (!mounted || !identical(_session, session)) return;
+      final hasPicture =
+          session.image.value != null || session.videoSize.value != null;
+      if (hasPicture || _videoFailure.value.$1.isNotEmpty) return;
+      final linked = session.stats.value['connected'] == true;
+      if (linked && wait == _connectTimeout) {
+        _armConnectTimer(session, _linkedGrace);
+        return;
+      }
+      setState(() => _connectTimedOut = true);
+    });
+  }
+
+  static const _linkedGrace = Duration(seconds: 20);
+
   /// Connects [session] to the host without letting a rejected future escape
   /// as an unhandled error; a failure becomes the page's native error instead.
   void _startSession(NativeSession session) {
     unawaited(DeviceStore.instance.markUsed(widget.device.id));
+    _connectTimedOut = false;
+    _connectTimer?.cancel();
+    _armConnectTimer(session, _connectTimeout);
     unawaited(
       session
           .connect(
@@ -471,13 +527,211 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     if (!next) _audioSink.close();
   }
 
+  /// Starts or stops recording the incoming stream to an MP4 on this PC.
+  Future<void> _toggleRecording(bool enabled) async {
+    final session = _session;
+    if (session == null || _recordingBusy) return;
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    _recordingBusy = true;
+    try {
+      if (enabled) {
+        final path = _nextRecordingPath();
+        final started = session.startRecording(path);
+        session.refreshStats();
+        if (!started) {
+          final error =
+              session.stats.value['recording_error'] as String? ?? '';
+          messenger?.showSnackBar(
+            SnackBar(
+              content: Text(
+                error.isEmpty
+                    ? 'Could not start recording'
+                    : 'Could not start recording: $error',
+              ),
+            ),
+          );
+          return;
+        }
+        messenger?.showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 3),
+            content: Text('Recording to $path'),
+          ),
+        );
+      } else {
+        final result = session.stopRecording();
+        session.refreshStats();
+        final stats = session.stats.value;
+        final path = stats['recording_path'] as String? ?? '';
+        final error = stats['recording_error'] as String? ?? '';
+        final String message;
+        if (result == 1) {
+          message = path.isEmpty
+              ? 'Recording saved'
+              : 'Recording saved to $path';
+        } else if (result == 0) {
+          message = 'No recording was running';
+        } else {
+          message = error.isEmpty
+              ? 'Recording could not be saved'
+              : 'Recording could not be saved: $error';
+        }
+        messenger?.showSnackBar(
+          SnackBar(
+            duration: const Duration(seconds: 4),
+            content: Text(message),
+          ),
+        );
+      }
+    } finally {
+      _recordingBusy = false;
+    }
+  }
+
+  static String _nextRecordingPath() {
+    final home =
+        Platform.environment['USERPROFILE'] ??
+        Platform.environment['HOME'] ??
+        Directory.current.path;
+    final sep = Platform.pathSeparator;
+    final now = DateTime.now();
+    String two(int value) => value.toString().padLeft(2, '0');
+    final stamp =
+        '${now.year}${two(now.month)}${two(now.day)}-'
+        '${two(now.hour)}${two(now.minute)}${two(now.second)}';
+    return '$home${sep}Videos${sep}PlanetDesk${sep}planetdesk-$stamp.mp4';
+  }
+
+  Future<void> _handleDropCall(MethodCall call) async {
+    if (call.method != 'filesDropped') return;
+    final raw = call.arguments;
+    if (raw is! List) return;
+    final paths = raw
+        .whereType<String>()
+        .where((path) => path.isNotEmpty)
+        .toList();
+    if (paths.isEmpty) return;
+    await _sendDroppedFiles(paths);
+  }
+
+  /// Uploads files dropped onto the controller window to the PC's received
+  /// files folder. Folders are skipped until recursive transfer exists.
+  Future<void> _sendDroppedFiles(List<String> paths) async {
+    final messenger = ScaffoldMessenger.maybeOf(context);
+    final session = _session;
+    if (session == null) {
+      messenger?.showSnackBar(
+        const SnackBar(content: Text('Connect to the PC before dropping files')),
+      );
+      return;
+    }
+    if (_dropBusy) {
+      messenger?.showSnackBar(
+        const SnackBar(content: Text('Still sending the previous dropped files')),
+      );
+      return;
+    }
+    final files = <File>[];
+    var skipped = 0;
+    for (final path in paths) {
+      if (FileSystemEntity.typeSync(path) == FileSystemEntityType.file) {
+        files.add(File(path));
+      } else {
+        skipped++;
+      }
+    }
+    if (files.isEmpty) {
+      messenger?.showSnackBar(
+        SnackBar(
+          content: Text(
+            skipped > 0
+                ? 'Folders cannot be dropped yet'
+                : 'No files to send',
+          ),
+        ),
+      );
+      return;
+    }
+    _dropBusy = true;
+    final label = files.length == 1
+        ? HostFiles.localName(files.first.path)
+        : '${files.length} files';
+    messenger?.showSnackBar(
+      SnackBar(
+        content: Text('Sending $label to the PC...'),
+        duration: const Duration(minutes: 30),
+      ),
+    );
+    final api = HostFiles(session);
+    var sent = 0;
+    String? firstPath;
+    String? lastError;
+    try {
+      for (final file in files) {
+        try {
+          final remote = await api.dropFile(file);
+          firstPath ??= remote;
+          sent++;
+        } catch (e) {
+          lastError = e.toString();
+        }
+      }
+    } finally {
+      _dropBusy = false;
+    }
+    if (!mounted) return;
+    messenger?.hideCurrentSnackBar();
+    final String message;
+    if (sent == 0) {
+      message = 'Could not send $label: ${lastError ?? 'transfer failed'}';
+    } else if (sent == files.length) {
+      final destination = files.length == 1
+          ? firstPath!
+          : _parentPath(firstPath!);
+      message = files.length == 1
+          ? 'Saved to $destination'
+          : 'Saved $sent files to $destination';
+    } else {
+      message =
+          'Sent $sent of ${files.length} files. ${lastError ?? 'Some files failed'}';
+    }
+    messenger?.showSnackBar(
+      SnackBar(content: Text(message), duration: const Duration(seconds: 5)),
+    );
+  }
+
+  static String _parentPath(String path) {
+    final cut = path.lastIndexOf(RegExp(r'[\\/]'));
+    return cut > 0 ? path.substring(0, cut) : path;
+  }
+
   void _togglePrivacyScreen(bool enabled) {
-    setState(() => _privacyScreen = enabled);
-    _session?.setPrivacyScreen(enabled);
+    final blockInput = enabled && _blockLocalInput;
+    setState(() {
+      _privacyScreen = enabled;
+      if (!enabled) _blockLocalInput = false;
+    });
+    _session?.setPrivacyScreen(enabled, blockInput: blockInput);
     ScaffoldMessenger.maybeOf(context)?.showSnackBar(
       SnackBar(
         duration: const Duration(seconds: 2),
         content: Text(enabled ? 'Host screen blanked' : 'Host screen restored'),
+      ),
+    );
+  }
+
+  void _toggleBlockLocalInput(bool enabled) {
+    if (!_privacyScreen) return;
+    setState(() => _blockLocalInput = enabled);
+    _session?.setPrivacyScreen(true, blockInput: enabled);
+    ScaffoldMessenger.maybeOf(context)?.showSnackBar(
+      SnackBar(
+        duration: const Duration(seconds: 2),
+        content: Text(
+          enabled
+              ? 'Local keyboard and mouse blocked'
+              : 'Local keyboard and mouse released',
+        ),
       ),
     );
   }
@@ -557,6 +811,10 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   void _onStatsChanged() {
     final stats = _session?.stats.value;
     if (stats == null) return;
+    final recording = stats['recording'] == true;
+    if (recording != _recording) {
+      setState(() => _recording = recording);
+    }
     final failure = stats['error'] as String? ?? '';
     final signIn = stats['sign_in_required'] == true;
     final next = (failure, signIn);
@@ -584,7 +842,13 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     }
     _lastRenew = now;
     debugPrint('PD session token expired, renewing');
-    Future.microtask(() => _retryWithPassword(NativeSession.accessPassword));
+    Future.microtask(() async {
+      // A stale token can be rejected before its local expiry clock passes,
+      // so force a real refresh before starting the replacement session.
+      final token = await Account.instance.idToken(forceRefresh: true);
+      if (token == null || token.isEmpty) return;
+      await _retryWithPassword(NativeSession.accessPassword);
+    });
   }
 
   void _handleClipboardText(Map<String, dynamic> stats) {
@@ -753,10 +1017,12 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       _hotkeyTimer?.cancel();
       _desktopFocus.removeListener(_onDesktopFocusChanged);
       _desktopFocus.dispose();
+      if (Platform.isWindows) _dropChannel.setMethodCallHandler(null);
       NativeSession.stopDesktopHotkeys();
       _releaseRemoteKeys();
     }
     _audioTimer?.cancel();
+    _connectTimer?.cancel();
     _cursorPos.dispose();
     _mouseCentre.dispose();
     _strokeRev.dispose();
@@ -765,6 +1031,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     _imeCloseTimer?.cancel();
     _audioSink.close();
     _gamepad?.stop();
+    _mic.stop();
     // Never leave the PC annotated once the view is gone, and do not keep the
     // host password in memory after the session that used it.
     _session?.setDrawEnabled(false);
@@ -780,7 +1047,13 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   void didChangeAppLifecycleState(AppLifecycleState state) {
     // Switching to another app drops the focus that the hook relies on, so
     // nothing is left holding a key down on the host.
-    if (state != AppLifecycleState.resumed) _releaseRemoteKeys();
+    if (state != AppLifecycleState.resumed) {
+      _releaseRemoteKeys();
+    } else {
+      // Timers are paused in the background; push a current token in case the
+      // session reconnect lands before the periodic refresh ticks again.
+      unawaited(_session?.refreshAuthToken() ?? Future<void>.value());
+    }
   }
 
   void _onDesktopFocusChanged() {
@@ -838,6 +1111,35 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     return KeyEventResult.handled;
   }
 
+  /// Starts or stops streaming the phone microphone to the PC.
+  Future<void> _setMic(bool on) async {
+    if (!on) {
+      await _mic.stop();
+      _session?.micAudio(Int16List(0));
+      if (mounted) {
+        setState(() {
+          _micOn = false;
+          _micNote = '';
+        });
+      }
+      return;
+    }
+    final result = await _mic.start((pcm) => _session?.micAudio(pcm));
+    if (!mounted) {
+      await _mic.stop();
+      return;
+    }
+    setState(() {
+      _micOn = result == 'ok';
+      _micNote = switch (result) {
+        'ok' => '',
+        'denied' => 'Allow the microphone for PlanetDesk in Android settings',
+        'unsupported' => 'Not available on this device',
+        _ => 'Could not open the phone microphone',
+      };
+    });
+  }
+
   /// Applies [password] and rebuilds the native session against the same PC.
   ///
   /// The host closes an unauthenticated link, so the only way to retry is a
@@ -845,8 +1147,18 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   /// and is rebuilt with it.
   Future<void> _retryWithPassword(String password) async {
     NativeSession.accessPassword = password;
+    await _restartSession();
+  }
+
+  /// Drops the current native session and dials the same PC again.
+  Future<void> _restartSession() async {
+    _connectTimer?.cancel();
+    _connectTimedOut = false;
+    _videoFailure.value = ('', false);
     _gamepad?.stop();
     _gamepad = null;
+    _mic.stop();
+    _micOn = false;
     final previous = _session;
     _session = null;
     previous?.stats.removeListener(_onStatsChanged);
@@ -1950,6 +2262,39 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                   ValueListenableBuilder<Map<String, dynamic>>(
                     valueListenable: _session!.stats,
                     builder: (context, stats, _) {
+                      final supported = stats['mic_supported'] == true;
+                      final ready = stats['mic_ready'] == true;
+                      final error = stats['mic_error'] as String? ?? '';
+                      return ListTile(
+                        title: const Text('Phone microphone'),
+                        subtitle: Text(
+                          !supported
+                              ? 'Update PlanetDesk on the PC to use this'
+                              : _micNote.isNotEmpty
+                              ? _micNote
+                              : error.isNotEmpty
+                              ? error
+                              : _micOn && ready
+                              ? 'PC apps hear you through "CABLE Output"'
+                              : 'Talk into the phone, the PC hears it as a '
+                                    'mic (needs VB-CABLE on the PC)',
+                        ),
+                        trailing: Switch(
+                          value: _micOn,
+                          onChanged: supported
+                              ? (value) async {
+                                  await _setMic(value);
+                                  setSheetState(() {});
+                                }
+                              : null,
+                        ),
+                      );
+                    },
+                  ),
+                if (_session != null)
+                  ValueListenableBuilder<Map<String, dynamic>>(
+                    valueListenable: _session!.stats,
+                    builder: (context, stats, _) {
                       final displays = _orderedDisplays(stats);
                       if (displays.length < 2) return const SizedBox.shrink();
                       final current =
@@ -2031,6 +2376,8 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       _imeCloseTimer?.cancel();
       _imeCloseTimer = Timer(const Duration(milliseconds: 400), () {
         if (!mounted || !_keyboardOpen || _lastImeInset != 0) return;
+        // Keys/Keybinds tabs hide the phone keyboard on purpose.
+        if (_keyboardTab != 0) return;
         if (View.of(context).viewInsets.bottom > 0) return;
         _setKeyboardOpen(false);
       });
@@ -2061,6 +2408,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
             child: KeyboardSheet(
               onKey: (scancode, down) => _session?.key(scancode, down: down),
               onClose: () => _setKeyboardOpen(false),
+              onTabChanged: (tab) => _keyboardTab = tab,
             ),
           ),
         if (open) SizedBox(height: ime),
@@ -2146,6 +2494,8 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
           session: _session,
           error: _nativeError,
           onPassword: _retryWithPassword,
+          timedOut: _connectTimedOut,
+          onRetry: _restartSession,
           view: _shownView,
           onDown: _onPointerDown,
           onMove: _onPointerMove,
@@ -2364,6 +2714,8 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
 
         if (_desktop && !_desktopFullscreen)
           Positioned(top: 0, left: 0, right: 0, child: _desktopBar(context)),
+        if (_session != null)
+          Positioned.fill(child: _controlOverlays(context)),
       ],
     );
   }
@@ -2481,6 +2833,30 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                 ValueListenableBuilder<Map<String, dynamic>>(
                   valueListenable: _session!.stats,
                   builder: (context, stats, _) {
+                    if (stats['view_only'] != true) {
+                      return const SizedBox.shrink();
+                    }
+                    final pending = stats['control_pending'] == true;
+                    return Padding(
+                      padding: const EdgeInsets.only(right: 6),
+                      child: _barChip(
+                        icon: Icons.visibility_off_outlined,
+                        label: compact
+                            ? s.viewOnly
+                            : pending
+                            ? s.controlRequested
+                            : '${s.viewOnly} · ${s.requestControl}',
+                        active: true,
+                        accent: const Color(0xFFFFB74D),
+                        onTap: pending ? () {} : _requestControl,
+                      ),
+                    );
+                  },
+                ),
+              if (_session != null)
+                ValueListenableBuilder<Map<String, dynamic>>(
+                  valueListenable: _session!.stats,
+                  builder: (context, stats, _) {
                     final fps = (stats['fps'] as num?)?.toInt() ?? _fps;
                     final kbps =
                         (stats['kbps'] as num?)?.toInt() ?? _bitrateKbps;
@@ -2497,6 +2873,16 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                   },
                 ),
               const SizedBox(width: 6),
+              if (_recording) ...[
+                const SizedBox(width: 6),
+                _barChip(
+                  icon: Icons.stop_circle_outlined,
+                  label: compact ? '' : 'Recording',
+                  active: true,
+                  accent: const Color(0xFFFF5252),
+                  onTap: () => _toggleRecording(false),
+                ),
+              ],
               _barChip(
                 icon: _desktopFullscreen
                     ? Icons.fullscreen_exit
@@ -2589,9 +2975,12 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     required String label,
     required bool active,
     required VoidCallback onTap,
+    Color? accent,
   }) {
+    final tint = accent ?? const Color(0xFF2E7DF7);
+    final foreground = accent ?? const Color(0xFF8AB4F8);
     return Material(
-      color: active ? const Color(0x332E7DF7) : Colors.white10,
+      color: active ? tint.withValues(alpha: 0.22) : Colors.white10,
       borderRadius: BorderRadius.circular(8),
       child: InkWell(
         borderRadius: BorderRadius.circular(8),
@@ -2604,7 +2993,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
               Icon(
                 icon,
                 size: 15,
-                color: active ? const Color(0xFF8AB4F8) : Colors.white70,
+                color: active ? foreground : Colors.white70,
               ),
               if (label.isNotEmpty) ...[
                 const SizedBox(width: 6),
@@ -2644,6 +3033,218 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     session.key(del, down: false);
     session.key(alt, down: false);
     session.key(ctrl, down: false);
+  }
+
+  void _requestControl() {
+    final session = _session;
+    if (session == null) return;
+    session.requestControl();
+    session.refreshStats();
+  }
+
+  void _respondControl(int requestId, bool accept) {
+    final session = _session;
+    if (session == null) return;
+    session.respondControl(requestId, accept: accept);
+    session.refreshStats();
+  }
+
+  void _clearControlMessage() {
+    final session = _session;
+    if (session == null) return;
+    session.clearControlMessage();
+    session.refreshStats();
+  }
+
+  /// View-only badge, handover prompt and control result toast. Kept above the
+  /// stream on every layout: phone, desktop window and desktop fullscreen.
+  Widget _controlOverlays(BuildContext context) {
+    final session = _session;
+    if (session == null) return const SizedBox.shrink();
+    final s = PdStrings.of(context);
+    return ValueListenableBuilder<Map<String, dynamic>>(
+      valueListenable: session.stats,
+      builder: (context, stats, _) {
+        final viewOnly = stats['view_only'] == true;
+        final handedOver = stats['handed_over'] == true;
+        final pending = stats['control_pending'] == true;
+        final requestId = (stats['control_request_id'] as num?)?.toInt() ?? 0;
+        final requester = (stats['control_request'] as String?) ?? '';
+        final message = (stats['control_message'] as String?) ?? '';
+        final desktopBar = _desktop && !_desktopFullscreen;
+        final barTop = desktopBar ? 60.0 : 10.0;
+        final badgeTop = _desktop && _desktopFullscreen ? 56.0 : 10.0;
+        return SafeArea(
+          child: Stack(
+            children: [
+              if (viewOnly && !handedOver && (!_desktop || _desktopFullscreen))
+                Positioned(
+                  top: badgeTop,
+                  right: 12,
+                  child: _viewOnlyBadge(s, pending),
+                ),
+              if (requestId > 0)
+                Positioned(
+                  top: barTop,
+                  left: 12,
+                  right: 12,
+                  child: Center(
+                    child: _controlPrompt(s, requestId, requester),
+                  ),
+                ),
+              if (message.isNotEmpty)
+                Positioned(
+                  top: viewOnly && !_desktop ? barTop + 52 : barTop,
+                  left: 12,
+                  right: 12,
+                  child: Center(child: _controlMessageCard(message)),
+                ),
+            ],
+          ),
+        );
+      },
+    );
+  }
+
+  Widget _viewOnlyBadge(PdStrings s, bool pending) {
+    return Material(
+      color: const Color(0xF2161A21),
+      elevation: 8,
+      borderRadius: BorderRadius.circular(12),
+      child: Padding(
+        padding: const EdgeInsets.fromLTRB(10, 6, 6, 6),
+        child: Row(
+          mainAxisSize: MainAxisSize.min,
+          children: [
+            const Icon(
+              Icons.visibility_off_outlined,
+              size: 16,
+              color: Color(0xFFFFB74D),
+            ),
+            const SizedBox(width: 6),
+            Text(
+              s.viewOnly,
+              style: const TextStyle(
+                fontSize: 12,
+                fontWeight: FontWeight.w600,
+              ),
+            ),
+            const SizedBox(width: 8),
+            if (pending)
+              Padding(
+                padding: const EdgeInsets.symmetric(horizontal: 6),
+                child: Text(
+                  s.controlRequested,
+                  style: const TextStyle(
+                    fontSize: 12,
+                    color: Colors.white70,
+                  ),
+                ),
+              )
+            else
+              TextButton(
+                style: TextButton.styleFrom(
+                  visualDensity: VisualDensity.compact,
+                  padding: const EdgeInsets.symmetric(horizontal: 8),
+                  minimumSize: Size.zero,
+                  tapTargetSize: MaterialTapTargetSize.shrinkWrap,
+                ),
+                onPressed: _requestControl,
+                child: Text(s.requestControl, style: const TextStyle(fontSize: 12)),
+              ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _controlPrompt(PdStrings s, int requestId, String requester) {
+    return Material(
+      color: const Color(0xF2161A21),
+      elevation: 18,
+      borderRadius: BorderRadius.circular(14),
+      child: Container(
+        constraints: const BoxConstraints(maxWidth: 360),
+        padding: const EdgeInsets.fromLTRB(14, 12, 10, 10),
+        decoration: BoxDecoration(
+          borderRadius: BorderRadius.circular(14),
+          border: Border.all(color: Colors.white12),
+        ),
+        child: Column(
+          mainAxisSize: MainAxisSize.min,
+          crossAxisAlignment: CrossAxisAlignment.start,
+          children: [
+            Row(
+              children: [
+                const Icon(
+                  Icons.pan_tool_alt_outlined,
+                  size: 18,
+                  color: Color(0xFFFFB74D),
+                ),
+                const SizedBox(width: 8),
+                Expanded(
+                  child: Text(
+                    s.controlWants(requester),
+                    style: const TextStyle(
+                      fontSize: 13,
+                      fontWeight: FontWeight.w600,
+                    ),
+                  ),
+                ),
+              ],
+            ),
+            const SizedBox(height: 8),
+            Row(
+              mainAxisAlignment: MainAxisAlignment.end,
+              children: [
+                TextButton(
+                  onPressed: () => _respondControl(requestId, false),
+                  child: Text(s.decline),
+                ),
+                const SizedBox(width: 6),
+                FilledButton(
+                  onPressed: () => _respondControl(requestId, true),
+                  child: Text(s.accept),
+                ),
+              ],
+            ),
+          ],
+        ),
+      ),
+    );
+  }
+
+  Widget _controlMessageCard(String message) {
+    return Material(
+      color: const Color(0xF2161A21),
+      elevation: 10,
+      borderRadius: BorderRadius.circular(12),
+      child: ConstrainedBox(
+        constraints: const BoxConstraints(maxWidth: 420),
+        child: Padding(
+          padding: const EdgeInsets.fromLTRB(12, 6, 4, 6),
+          child: Row(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Icon(
+                Icons.info_outline,
+                size: 16,
+                color: Color(0xFF8AB4F8),
+              ),
+              const SizedBox(width: 8),
+              Flexible(
+                child: Text(message, style: const TextStyle(fontSize: 12)),
+              ),
+              IconButton(
+                visualDensity: VisualDensity.compact,
+                icon: const Icon(Icons.close, size: 16),
+                onPressed: _clearControlMessage,
+              ),
+            ],
+          ),
+        ),
+      ),
+    );
   }
 
   /// The desktop Control center: the same features as the mobile panel, laid
@@ -2844,6 +3445,14 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                 value: _privacyScreen,
                 onChanged: _togglePrivacyScreen,
               ),
+              _ccSwitch(
+                label: 'Block local input',
+                subtitle: _privacyScreen
+                    ? 'Local keyboard and mouse stop working at the PC'
+                    : 'Turn on Privacy screen first',
+                value: _blockLocalInput,
+                onChanged: _privacyScreen ? _toggleBlockLocalInput : null,
+              ),
 
               _ccSection(s.sound),
               _ccSwitch(
@@ -2851,6 +3460,16 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                 subtitle: s.soundBody,
                 value: _soundOn,
                 onChanged: (_) => _toggleSound(),
+              ),
+
+              _ccSection('Recording'),
+              _ccSwitch(
+                label: 'Record session',
+                subtitle: _recording
+                    ? 'Saving to Videos\\PlanetDesk on this PC'
+                    : 'Save this session as an MP4 on this PC',
+                value: _recording,
+                onChanged: _recordingBusy ? null : _toggleRecording,
               ),
 
               _ccSection(s.tools),
@@ -3012,7 +3631,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     required String label,
     String? subtitle,
     required bool value,
-    required ValueChanged<bool> onChanged,
+    required ValueChanged<bool>? onChanged,
   }) {
     return Padding(
       padding: const EdgeInsets.symmetric(vertical: 2),
@@ -3079,46 +3698,83 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     final action = await showModalBottomSheet<SystemAction>(
       context: context,
       backgroundColor: PlanetTheme.surfaceHigh,
-      builder: (context) => SafeArea(
-        child: Column(
-          mainAxisSize: MainAxisSize.min,
-          children: [
-            const Padding(
-              padding: EdgeInsets.symmetric(vertical: 12),
-              child: Text(
-                'Windows shortcuts',
-                style: TextStyle(fontWeight: FontWeight.w600),
+      builder: (context) => StatefulBuilder(
+        builder: (context, setSheetState) => SafeArea(
+          child: Column(
+            mainAxisSize: MainAxisSize.min,
+            children: [
+              const Padding(
+                padding: EdgeInsets.symmetric(vertical: 12),
+                child: Text(
+                  'Windows shortcuts',
+                  style: TextStyle(fontWeight: FontWeight.w600),
+                ),
               ),
-            ),
-            _SheetRow(
-              icon: Icons.lock_outline,
-              label: 'Lock desktop',
-              action: SystemAction.lock,
-            ),
-            _SheetRow(
-              icon: Icons.restart_alt,
-              label: 'Restart PC',
-              action: SystemAction.reboot,
-              destructive: true,
-            ),
-            _SheetRow(
-              icon: Icons.power_settings_new,
-              label: 'Shut down',
-              action: SystemAction.shutdown,
-              destructive: true,
-            ),
-            _SheetRow(
-              icon: Icons.task_alt,
-              label: 'Task manager',
-              action: SystemAction.taskManager,
-            ),
-            _SheetRow(
-              icon: Icons.keyboard,
-              label: 'Show desktop',
-              action: SystemAction.showDesktop,
-            ),
-            const SizedBox(height: 8),
-          ],
+              SwitchListTile(
+                secondary: const Icon(
+                  Icons.visibility_off_outlined,
+                  color: Colors.white70,
+                ),
+                title: const Text('Privacy screen'),
+                subtitle: const Text(
+                  'Blanks the PC screen, the stream keeps running',
+                ),
+                value: _privacyScreen,
+                onChanged: (value) {
+                  _togglePrivacyScreen(value);
+                  setSheetState(() {});
+                },
+              ),
+              SwitchListTile(
+                secondary: const Icon(
+                  Icons.block,
+                  color: Colors.white70,
+                ),
+                title: const Text('Block local input'),
+                subtitle: Text(
+                  _privacyScreen
+                      ? 'Blocks the keyboard and mouse at the PC'
+                      : 'Turn on Privacy screen first',
+                ),
+                value: _blockLocalInput,
+                onChanged: _privacyScreen
+                    ? (value) {
+                        _toggleBlockLocalInput(value);
+                        setSheetState(() {});
+                      }
+                    : null,
+              ),
+              const Divider(height: 1, color: Colors.white12),
+              _SheetRow(
+                icon: Icons.lock_outline,
+                label: 'Lock desktop',
+                action: SystemAction.lock,
+              ),
+              _SheetRow(
+                icon: Icons.restart_alt,
+                label: 'Restart PC',
+                action: SystemAction.reboot,
+                destructive: true,
+              ),
+              _SheetRow(
+                icon: Icons.power_settings_new,
+                label: 'Shut down',
+                action: SystemAction.shutdown,
+                destructive: true,
+              ),
+              _SheetRow(
+                icon: Icons.task_alt,
+                label: 'Task manager',
+                action: SystemAction.taskManager,
+              ),
+              _SheetRow(
+                icon: Icons.keyboard,
+                label: 'Show desktop',
+                action: SystemAction.showDesktop,
+              ),
+              const SizedBox(height: 8),
+            ],
+          ),
         ),
       ),
     );
@@ -3350,6 +4006,8 @@ class _VideoSurface extends StatelessWidget {
     required this.session,
     required this.error,
     required this.onPassword,
+    required this.timedOut,
+    required this.onRetry,
     required this.view,
     required this.onDown,
     required this.onMove,
@@ -3365,6 +4023,8 @@ class _VideoSurface extends StatelessWidget {
   final NativeSession? session;
   final String? error;
   final Future<void> Function(String) onPassword;
+  final bool timedOut;
+  final VoidCallback onRetry;
   final RemoteViewTransform view;
   final void Function(PointerDownEvent, Size, Size) onDown;
   final void Function(PointerMoveEvent, Size, Size) onMove;
@@ -3432,6 +4092,15 @@ class _VideoSurface extends StatelessWidget {
         } else if (image != null) {
           imageSize = Size(image.width.toDouble(), image.height.toDouble());
           picture = RawImage(image: image, fit: BoxFit.fill);
+        } else if (timedOut) {
+          return _Placeholder(
+            title: 'Could not reach the PC',
+            detail:
+                'Check that the PC is on, PlanetDesk is running and '
+                'both devices are online.',
+            spinner: false,
+            onRetry: onRetry,
+          );
         } else {
           return const _Placeholder(
             title: 'Waiting for video stream',
@@ -4281,11 +4950,13 @@ class _Placeholder extends StatelessWidget {
     required this.title,
     required this.detail,
     this.spinner = true,
+    this.onRetry,
   });
 
   final String title;
   final String detail;
   final bool spinner;
+  final VoidCallback? onRetry;
 
   @override
   Widget build(BuildContext context) {
@@ -4324,6 +4995,14 @@ class _Placeholder extends StatelessWidget {
                   context,
                 ).textTheme.bodySmall?.copyWith(color: Colors.white38),
               ),
+            ),
+          ],
+          if (onRetry != null) ...[
+            const SizedBox(height: 16),
+            FilledButton.icon(
+              onPressed: onRetry,
+              icon: const Icon(Icons.refresh),
+              label: const Text('Retry'),
             ),
           ],
         ],

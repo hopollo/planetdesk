@@ -38,6 +38,9 @@ pub struct Settings {
     pub allow_remote_control: bool,
     /// When false, file list/read/upload requests are refused.
     pub allow_file_transfer: bool,
+    /// Additional authenticated connections join view-only instead of taking
+    /// over from the active controller.
+    pub multi_viewer: bool,
     /// Lock the PC when a controller session ends.
     pub auto_lock: bool,
     /// When false, shutdown/restart/sleep requests are refused.
@@ -59,6 +62,8 @@ pub struct Settings {
     /// Name this PC announces on the LAN and the account. Empty uses the
     /// Windows computer name.
     pub device_name: String,
+    /// Automatic update mode: `auto`, `notify` or `off`.
+    pub update_mode: String,
     /// Recent sessions, newest first.
     pub recent: Vec<RecentConnection>,
 }
@@ -68,6 +73,7 @@ impl Default for Settings {
         Self {
             allow_remote_control: true,
             allow_file_transfer: true,
+            multi_viewer: false,
             auto_lock: false,
             allow_power_control: true,
             prevent_sleep: true,
@@ -77,6 +83,7 @@ impl Default for Settings {
             password_hash: String::new(),
             language: "auto".to_string(),
             device_name: String::new(),
+            update_mode: "auto".to_string(),
             recent: Vec::new(),
         }
     }
@@ -178,6 +185,10 @@ pub fn file_transfer_enabled() -> bool {
     snapshot().allow_file_transfer
 }
 
+pub fn multi_viewer_enabled() -> bool {
+    snapshot().multi_viewer
+}
+
 pub fn auto_lock_enabled() -> bool {
     snapshot().auto_lock
 }
@@ -213,6 +224,20 @@ pub fn allow_remote_boot_enabled() -> bool {
 /// Configured language code: `auto`, `en` or `fr`.
 pub fn language() -> String {
     snapshot().language
+}
+
+/// Normalizes the update mode, defaulting unknown values to `auto`.
+pub fn normalize_update_mode(value: &str) -> String {
+    match value.trim().to_ascii_lowercase().as_str() {
+        "notify" => "notify".to_string(),
+        "off" => "off".to_string(),
+        _ => "auto".to_string(),
+    }
+}
+
+/// Configured automatic update mode: `auto`, `notify` or `off`.
+pub fn update_mode() -> String {
+    normalize_update_mode(&snapshot().update_mode)
 }
 
 /// True once a password is configured.
@@ -455,7 +480,24 @@ mod tests {
         assert!(settings.allow_remote_boot);
         assert!(settings.password_hash.is_empty());
         assert_eq!(settings.language, "auto");
+        assert_eq!(settings.update_mode, "auto");
         assert!(settings.recent.is_empty());
+    }
+
+    #[test]
+    fn update_mode_defaults_to_auto_for_old_files() {
+        assert_eq!(Settings::default().update_mode, "auto");
+        let old: Settings = serde_json::from_str(r#"{"auto_lock":true}"#).unwrap();
+        assert_eq!(old.update_mode, "auto");
+    }
+
+    #[test]
+    fn update_mode_accepts_only_known_values() {
+        assert_eq!(normalize_update_mode("auto"), "auto");
+        assert_eq!(normalize_update_mode(" notify "), "notify");
+        assert_eq!(normalize_update_mode("OFF"), "off");
+        assert_eq!(normalize_update_mode("sometimes"), "auto");
+        assert_eq!(normalize_update_mode(""), "auto");
     }
 
     #[test]

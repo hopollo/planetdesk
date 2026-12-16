@@ -145,7 +145,7 @@ pub async fn run(cfg: SessionConfig, tls: Tls) -> Result<()> {
     }
 }
 
-fn data_dir() -> Result<PathBuf> {
+pub fn data_dir() -> Result<PathBuf> {
     #[cfg(windows)]
     {
         let base = std::env::var_os("ProgramData")

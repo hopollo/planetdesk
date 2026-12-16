@@ -67,6 +67,12 @@ pub struct SessionStats {
     pub schedule_active: bool,
     pub schedule_deadline_unix_s: u64,
     pub schedule_action: u32,
+    /// Host plays the phone microphone (`features::MIC`).
+    pub mic_supported: bool,
+    /// Host confirmed the microphone reaches VB-CABLE.
+    pub mic_ready: bool,
+    /// Why the host could not play the microphone, empty otherwise.
+    pub mic_error: String,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -193,6 +199,8 @@ struct Keepalive {
     // Only held to keep the connection's driver alive; never read.
     _endpoint: Option<quinn::Endpoint>,
     peer: Option<Arc<dyn PeerConnection>>,
+    /// Unordered gamepad channel, only on the WebRTC paths.
+    input: Option<Arc<dyn DataChannel>>,
 }
 
 pub async fn run(
@@ -202,12 +210,23 @@ pub async fn run(
     stop: Arc<AtomicBool>,
     out: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     out_rx: SharedOutbox,
+    recording: crate::recording::RecorderHandle,
 ) -> Result<()> {
     let started = Instant::now();
     let (send, recv, transport, keepalive) = open_transport(&addr, remote, &stop).await?;
     tracing::info!(transport, ms = started.elapsed().as_millis() as u64, "session transport open");
     crate::lock_shared(&shared).stats.transport = transport.to_string();
-    let result = run_stream(send, recv, shared, stop, out, out_rx).await;
+    let result = run_stream(
+        send,
+        recv,
+        keepalive.input.clone(),
+        shared,
+        stop,
+        out,
+        out_rx,
+        recording,
+    )
+    .await;
     if let Some(peer) = keepalive.peer {
         let _ = peer.close().await;
     }
@@ -225,27 +244,83 @@ async fn open_transport(
     // The same holds when the account never published a certificate pin: the
     // peer could not be authenticated, so the relay path is the only safe one.
     let pin = crate::lan_pin();
-    let direct_error = if addr.trim().is_empty() {
-        anyhow!("no direct address (internet assistance)")
-    } else if pin.is_none() {
-        anyhow!("no certificate pin for the direct address")
-    } else {
-        match try_direct(addr, pin.as_deref().unwrap_or_default(), stop).await {
-            Ok((send, recv, endpoint)) => {
-                return Ok((
-                    send,
-                    recv,
-                    "lan",
-                    Keepalive {
-                        _endpoint: Some(endpoint),
-                        peer: None,
-                    },
-                ))
-            }
-            Err(e) => e,
-        }
-    };
+    let direct_ok = !addr.trim().is_empty() && pin.is_some();
+    if !direct_ok {
+        let why = if addr.trim().is_empty() {
+            "no direct address (internet assistance)"
+        } else {
+            "no certificate pin for the direct address"
+        };
+        return open_cloud(remote, stop, why.to_string()).await;
+    }
 
+    // Happy eyeballs: the LAN path gets a short head start, then the internet
+    // path starts alongside it and the first one to open wins. Waiting out the
+    // full LAN timeout first cost up to 4 s whenever the phone was away from
+    // home or the PC's address had changed.
+    let started = Instant::now();
+    let pin = pin.unwrap_or_default();
+    let direct = try_direct(addr, &pin, stop);
+    tokio::pin!(direct);
+    let direct_error = tokio::select! {
+        result = &mut direct => match result {
+            Ok((send, recv, endpoint)) => return Ok(lan(send, recv, endpoint)),
+            Err(e) => Some(format!("{e:#}")),
+        },
+        _ = tokio::time::sleep(DIRECT_HEAD_START) => None,
+    };
+    if let Some(error) = direct_error {
+        return open_cloud(remote, stop, error).await;
+    }
+    tracing::info!(ms = started.elapsed().as_millis() as u64, "LAN slow, starting the internet path in parallel");
+    let cloud = open_cloud(remote, stop, "still trying the LAN".to_string());
+    tokio::pin!(cloud);
+    tokio::select! {
+        result = &mut direct => match result {
+            Ok((send, recv, endpoint)) => Ok(lan(send, recv, endpoint)),
+            Err(e) => cloud
+                .await
+                .with_context(|| format!("direct path: {e:#}")),
+        },
+        result = &mut cloud => match result {
+            Ok(open) => Ok(open),
+            Err(cloud_error) => match direct.await {
+                Ok((send, recv, endpoint)) => Ok(lan(send, recv, endpoint)),
+                Err(e) => Err(cloud_error.context(format!("direct path: {e:#}"))),
+            },
+        },
+    }
+}
+
+/// Head start the LAN path gets before the internet path is tried too. A
+/// slow tablet needs about 1.2 s for the LAN QUIC handshake; starting the
+/// relay earlier left a half-open relay session on the PC for 10 s.
+const DIRECT_HEAD_START: Duration = Duration::from_millis(1500);
+
+fn lan(
+    send: FrameSend,
+    recv: FrameRecv,
+    endpoint: quinn::Endpoint,
+) -> (FrameSend, FrameRecv, &'static str, Keepalive) {
+    (
+        send,
+        recv,
+        "lan",
+        Keepalive {
+            _endpoint: Some(endpoint),
+            peer: None,
+            input: None,
+        },
+    )
+}
+
+/// The internet path: the assistance relay or the account relay.
+async fn open_cloud(
+    remote: Option<Credentials>,
+    stop: &AtomicBool,
+    direct_error: String,
+) -> Result<(FrameSend, FrameRecv, &'static str, Keepalive)> {
+    let direct_error = anyhow!(direct_error);
     // Attended assistance is its own door: the one-time code is the
     // credential, so the account path below is not used. The relay only pairs
     // the peers; the code never reaches it.
@@ -267,6 +342,7 @@ async fn open_transport(
                     Keepalive {
                         _endpoint: None,
                         peer: Some(session.peer),
+                        input: Some(session.input),
                     },
                 ));
             }
@@ -296,6 +372,7 @@ async fn open_transport(
         Keepalive {
             _endpoint: None,
             peer: Some(session.peer),
+            input: Some(session.input),
         },
     ))
 }
@@ -329,10 +406,12 @@ async fn cancelled(stop: &AtomicBool) {
 async fn run_stream(
     mut send: FrameSend,
     mut recv: FrameRecv,
+    input: Option<Arc<dyn DataChannel>>,
     shared: SharedHandle,
     stop: Arc<AtomicBool>,
     out: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     out_rx: SharedOutbox,
+    recording: crate::recording::RecorderHandle,
 ) -> Result<()> {
     // One task owns the send stream: control traffic, capture commands and user
     // input all arrive on this channel, so no caller has to wait on the link.
@@ -347,6 +426,15 @@ async fn run_stream(
         }
         send.finish().await;
     }));
+    // 0 until the host's Capabilities arrive (nothing may precede Hello),
+    // then 1 for the reliable stream or 2 for the unordered input channel.
+    let host_input = Arc::new(std::sync::atomic::AtomicU8::new(0));
+    let _pads = AbortOnDrop(tokio::spawn(pad_sender(
+        shared.clone(),
+        input,
+        host_input.clone(),
+        out.clone(),
+    )));
     {
         let mut s = crate::lock_shared(&shared);
         s.connected = true;
@@ -364,13 +452,14 @@ async fn run_stream(
     // and is checked exactly as before.
     {
         let (assist_id, assist_code) = crate::assist().unwrap_or_default();
+        let session_id = crate::lock_shared(&shared).session_id.clone();
         let hello = Envelope {
             seq: 0,
             body: Some(v1::envelope::Body::Hello(v1::Hello {
                 client_name: crate::client_name().unwrap_or_default(),
                 client_version: env!("CARGO_PKG_VERSION").to_string(),
                 role: 0,
-                session_id: String::new(),
+                session_id,
                 auth_token: crate::auth_token().unwrap_or_default(),
                 access_password: crate::access_password().unwrap_or_default(),
                 assist_device_id: assist_id,
@@ -403,6 +492,7 @@ async fn run_stream(
             codecs: Vec::new(),
             host_version: env!("CARGO_PKG_VERSION").to_string(),
             can_self_update: false,
+            view_only: false,
         })),
     };
     let _ = out.send(encode_envelope(&hello)?.to_vec());
@@ -429,12 +519,16 @@ async fn run_stream(
     let (frame_tx, frame_rx) =
         std::sync::mpsc::sync_channel::<(bytes::BytesMut, u64, Instant, u64, u64)>(16);
     let decoded = Arc::new(std::sync::atomic::AtomicU64::new(0));
+    // Set when the receive loop drops a frame because the decode queue is full.
+    let gap = Arc::new(AtomicBool::new(false));
     std::thread::Builder::new()
         .name("pd-decode".into())
         .spawn({
             let shared = shared.clone();
             let decoded = decoded.clone();
             let need_refresh = need_refresh.clone();
+            #[cfg(target_os = "android")]
+            let gap = gap.clone();
             let stream_epoch = stream_epoch.clone();
             let started = Instant::now();
             let mut first = true;
@@ -444,7 +538,7 @@ async fn run_stream(
                 // cannot be created.
                 #[cfg(target_os = "android")]
                 if let Some(window) = crate::mediacodec::current_surface() {
-                    if hw_decode_loop(window, &frame_rx, &shared, &decoded, &need_refresh) {
+                    if hw_decode_loop(window, &frame_rx, &shared, &decoded, &need_refresh, &gap) {
                         return;
                     }
                 }
@@ -577,7 +671,44 @@ async fn run_stream(
                     Some(v1::envelope::Body::Capabilities(caps)) => {
                         let mut s = crate::lock_shared(&shared);
                         s.host_version = caps.host_version.clone();
-                        s.can_self_update = caps.can_self_update;
+                        s.can_self_update = caps.can_self_update && !caps.view_only;
+                        let on = caps.feature_bits & features::INPUT_CHANNEL != 0;
+                        s.stats.mic_supported =
+                            caps.feature_bits & features::MIC != 0 && !caps.view_only;
+                        host_input.store(
+                            if on && !caps.view_only { 2 } else { 1 },
+                            Ordering::Relaxed,
+                        );
+                        let was_view_only = s.view_only;
+                        let was_handover = s.handed_over;
+                        s.view_only = caps.view_only;
+                        s.control_request_id = 0;
+                        s.control_request.clear();
+                        s.control_pending = false;
+                        s.handed_over = false;
+                        if !caps.view_only && (was_view_only || was_handover) {
+                            if was_handover || s.control_message.is_empty() {
+                                s.control_message = "You now have control".into();
+                            }
+                        }
+                        tracing::info!(
+                            input_channel = on,
+                            view_only = caps.view_only,
+                            "host capabilities"
+                        );
+                    }
+                    Some(v1::envelope::Body::ControlRequestNotice(n)) => {
+                        let mut s = crate::lock_shared(&shared);
+                        s.control_request_id = n.request_id;
+                        s.control_request = n.viewer_name;
+                    }
+                    Some(v1::envelope::Body::ControlResult(r)) => {
+                        let mut s = crate::lock_shared(&shared);
+                        s.control_pending = false;
+                        s.control_message = r.message;
+                        if r.accepted {
+                            s.handed_over = true;
+                        }
                     }
                     Some(v1::envelope::Body::UpdateOffer(offer)) => {
                         let mut s = crate::lock_shared(&shared);
@@ -636,7 +767,9 @@ async fn run_stream(
                             let select = Envelope {
                                 seq,
                                 body: Some(v1::envelope::Body::CaptureSelect(v1::CaptureSelect {
-                                    display_index: 0,
+                                    // The host's describe reply names its
+                                    // primary screen; 0 is not always it.
+                                    display_index: state.display_index,
                                     width: 0,
                                     height: 0,
                                     fps: req_fps,
@@ -804,6 +937,11 @@ async fn run_stream(
                         stats.stats.schedule_deadline_unix_s = s.deadline_unix_s;
                         stats.stats.schedule_action = s.action;
                     }
+                    Some(v1::envelope::Body::MicState(m)) => {
+                        let mut s = crate::lock_shared(&shared);
+                        s.stats.mic_ready = m.ready;
+                        s.stats.mic_error = m.message;
+                    }
                     Some(v1::envelope::Body::ErrorReport(e)) => {
                         // Host-side refusals are informational: keep the session up.
                         tracing::warn!(code = e.code, message = %e.message, "host error");
@@ -834,6 +972,7 @@ async fn run_stream(
 
             bytes += body.len() as u64;
             if kind == planetdesk_core::frame::KIND_AUDIO {
+                recording.push_audio(recv_at, &body);
                 if let Some(audio) = audio::parse_chunk(&body, audio_decoder.as_mut()) {
                     if let Some(sink) = crate::audio_sink() {
                         sink(&audio.pcm, audio.sample_rate, audio.channels);
@@ -865,6 +1004,13 @@ async fn run_stream(
                 }
                 continue;
             }
+            if kind == planetdesk_core::frame::KIND_VIDEO {
+                if let Ok((key, host_send_us, data)) =
+                    planetdesk_core::decode_video_with_ts(&body)
+                {
+                    recording.push_video(recv_at, host_send_us, key, data);
+                }
+            }
             // Drop instead of queueing when the decoder falls behind, like a
             // real player: stale frames are worthless.
             let epoch = stream_epoch.load(Ordering::Relaxed);
@@ -873,6 +1019,7 @@ async fn run_stream(
                 .is_err()
             {
                 dropped += 1;
+                gap.store(true, Ordering::Relaxed);
             }
         }
 
@@ -904,6 +1051,57 @@ const LINK_LOST_AFTER: Duration = Duration::from_secs(8);
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
+/// Sends gamepad states for one link. Over the unordered input channel each
+/// state is one message and the newest is repeated while held, because a lost
+/// message is never retransmitted. Otherwise states go once, in order, on the
+/// reliable stream like any other input.
+async fn pad_sender(
+    shared: SharedHandle,
+    input: Option<Arc<dyn DataChannel>>,
+    host_input: Arc<std::sync::atomic::AtomicU8>,
+    out: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
+) {
+    let wake = crate::lock_shared(&shared).pad_wake.clone();
+    let mut tick = tokio::time::interval(crate::pads::REPEAT_EVERY / 2);
+    tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Skip);
+    loop {
+        tokio::select! {
+            _ = wake.notified() => {}
+            _ = tick.tick() => {}
+        }
+        let mode = host_input.load(Ordering::Relaxed);
+        if mode == 0 {
+            continue;
+        }
+        {
+            let s = crate::lock_shared(&shared);
+            if s.view_only || s.handed_over {
+                continue;
+            }
+        }
+        let unordered = input.as_ref().filter(|_| mode == 2);
+        let due = crate::lock_shared(&shared)
+            .pads
+            .due(Instant::now(), unordered.is_some());
+        for (env, _fresh) in due {
+            let Ok(frame) = encode_envelope(&env) else {
+                continue;
+            };
+            match unordered {
+                Some(channel) => {
+                    // Loss is expected here; the next repeat covers it.
+                    let _ = channel.send(frame).await;
+                }
+                None => {
+                    if out.send(frame.to_vec()).is_err() {
+                        return;
+                    }
+                }
+            }
+        }
+    }
+}
+
 impl Drop for AbortOnDrop {
     fn drop(&mut self) {
         self.0.abort();
@@ -919,7 +1117,9 @@ fn hw_decode_loop(
     shared: &SharedHandle,
     decoded: &Arc<std::sync::atomic::AtomicU64>,
     need_refresh: &Arc<AtomicBool>,
+    gap: &Arc<AtomicBool>,
 ) -> bool {
+    let mut waiting_key = false;
     use crate::mediacodec::HwDecoder;
     let mut decoder: Option<HwDecoder> = None;
     let mut created_once = false;
@@ -1025,7 +1225,14 @@ fn hw_decode_loop(
                     now.stats.codec.clone()
                 }
             };
-            match HwDecoder::new(window.clone(), w, h, &codec, decoded.clone()) {
+            match HwDecoder::new(
+                window.clone(),
+                w,
+                h,
+                &codec,
+                decoded.clone(),
+                shared.clone(),
+            ) {
                 Ok(d) => {
                     let mut s = crate::lock_shared(&shared);
                     s.decoder = format!(
@@ -1058,10 +1265,27 @@ fn hw_decode_loop(
                 }
             }
         }
+        // A frame lost anywhere (full queue upstream, no codec slot here)
+        // breaks the reference chain: every later P-frame would smear the
+        // picture. Skip to the next IDR instead of feeding a broken GOP.
+        if gap.swap(false, Ordering::Relaxed) && !waiting_key {
+            waiting_key = true;
+            need_refresh.store(true, Ordering::Relaxed);
+        }
+        if waiting_key {
+            if !key {
+                continue;
+            }
+            waiting_key = false;
+        }
         let dec = decoder.as_mut().unwrap();
         fed_since_progress = fed_since_progress.saturating_add(1);
         match dec.decode(data, recv_at, recv_us, host_send_us) {
-            Ok(()) => {
+            Ok(false) => {
+                waiting_key = true;
+                need_refresh.store(true, Ordering::Relaxed);
+            }
+            Ok(true) => {
                 fails = 0;
                 let packed = dec.size.load(Ordering::Relaxed);
                 let mut s = crate::lock_shared(&shared);
@@ -1070,6 +1294,7 @@ fn hw_decode_loop(
             }
             Err(e) => {
                 fails += 1;
+                tracing::warn!(error = %e, fails, "mediacodec decode failed");
                 if fails >= 3 {
                     crate::lock_shared(&shared).error = Some(format!("decode: {e}"));
                 }
@@ -1081,6 +1306,52 @@ fn hw_decode_loop(
         }
     }
     true
+}
+
+/// A decode error is transient: once a picture reaches the Surface again the
+/// app must stop showing "The video could not be decoded on this device."
+/// Hardware decoding keeps the session (and its audio) alive, so without this
+/// the first failed decode leaves a permanent error over working video.
+#[cfg(any(target_os = "android", test))]
+pub(crate) fn clear_decode_error(s: &mut crate::Shared) {
+    if s.error
+        .as_deref()
+        .is_some_and(|error| error.starts_with("decode:") || error.starts_with("decoder:"))
+    {
+        s.error = None;
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::clear_decode_error;
+
+    #[test]
+    fn a_decoded_picture_clears_a_stale_decode_error() {
+        let mut shared = crate::Shared::default();
+        shared.error = Some("decode: queueInputBuffer -5".into());
+        clear_decode_error(&mut shared);
+        assert!(shared.error.is_none());
+    }
+
+    #[test]
+    fn a_decoded_picture_clears_a_decoder_setup_error() {
+        let mut shared = crate::Shared::default();
+        shared.error = Some("decoder: unsupported profile".into());
+        clear_decode_error(&mut shared);
+        assert!(shared.error.is_none());
+    }
+
+    #[test]
+    fn a_host_error_is_not_hidden_by_a_decoded_picture() {
+        let mut shared = crate::Shared::default();
+        shared.error = Some("capture failed: display is locked".into());
+        clear_decode_error(&mut shared);
+        assert_eq!(
+            shared.error.as_deref(),
+            Some("capture failed: display is locked")
+        );
+    }
 }
 
 fn now_us() -> u64 {

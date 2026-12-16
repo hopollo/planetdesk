@@ -49,7 +49,21 @@ pub fn incoming_target(path: &str) -> PathBuf {
     } else {
         configured
     };
-    incoming_target_in(path, &dir)
+    incoming_target_for(path, &dir)
+}
+
+fn incoming_target_for(path: &str, dir: &Path) -> PathBuf {
+    let trimmed = path.trim();
+    // Files dropped onto a controller session carry this marker instead of a
+    // remote path: the host chooses the configured received-files folder (or
+    // the signed-in user's Downloads) and ignores any folder in the local path.
+    if let Some(name) = trimmed.strip_prefix("@drop/") {
+        if !name.is_empty() && !name.contains(['\\', '/', ':']) {
+            return incoming_target_in(name, dir);
+        }
+        return PathBuf::new();
+    }
+    incoming_target_in(trimmed, dir)
 }
 
 fn incoming_target_in(path: &str, dir: &Path) -> PathBuf {
@@ -459,6 +473,16 @@ mod tests {
             incoming_target_in("C:\\Users\\me\\report.txt", dir),
             resolve("C:\\Users\\me\\report.txt")
         );
+    }
+
+    #[test]
+    fn dropped_files_land_in_the_received_folder() {
+        let dir = Path::new("D:\\Received");
+        assert_eq!(
+            incoming_target_for("@drop/report.txt", dir),
+            PathBuf::from("D:\\Received\\report.txt")
+        );
+        assert_eq!(incoming_target_for("@drop/..\\escape.txt", dir), PathBuf::new());
     }
 
     #[test]

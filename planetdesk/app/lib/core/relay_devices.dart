@@ -186,6 +186,25 @@ class RelayDevices {
     }
   }
 
+  /// Asks the relay to wake a sleeping PC through another online PC of this
+  /// account on the same subnet. Returns true when the request was queued.
+  bool wake(String id) {
+    if (_handle == nullptr || id.trim().isEmpty) return false;
+    final _StringD wake;
+    try {
+      wake = _lib.lookupFunction<_StringC, _StringD>('pd_devices_wake');
+    } catch (e) {
+      debugPrint('relay device wake unavailable: $e');
+      return false;
+    }
+    final idText = id.toNativeUtf8();
+    try {
+      return wake(_handle, idText) != 0;
+    } finally {
+      malloc.free(idText);
+    }
+  }
+
   void stop() {
     if (_handle != nullptr) {
       try {

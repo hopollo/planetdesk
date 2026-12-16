@@ -420,6 +420,7 @@ impl HwDecoder {
         height: u32,
         codec: &str,
         rendered: Arc<AtomicU64>,
+        shared: crate::SharedHandle,
     ) -> Result<Self> {
         crate::android_log::init();
         let mut sw = Switches::read();
@@ -487,7 +488,8 @@ impl HwDecoder {
                                 let size = size.clone();
                                 let latency = latency.clone();
                                 let queued = queued.clone();
-                                move || output_loop(codec, stop, size, rendered, latency, queued)
+                                let shared = shared.clone();
+                                move || output_loop(codec, stop, size, rendered, latency, queued, shared)
                             })?;
                         return Ok(Self {
                             codec,
@@ -618,19 +620,21 @@ impl HwDecoder {
     }
 
     /// Queues one Annex-B access unit. Output is rendered by the output thread.
+    /// Returns false when the frame was dropped (no free input slot): the
+    /// caller must then resync on an IDR, since later P-frames reference it.
     pub fn decode(
         &mut self,
         au: &[u8],
         recv_at: Instant,
         recv_us: u64,
         host_send_us: Option<u64>,
-    ) -> Result<()> {
+    ) -> Result<bool> {
         let codec = self.codec.0;
         // A slow codec gets 20 ms to free an input slot before the frame is
         // dropped; the caller's queue already drops stale frames.
         let idx = unsafe { AMediaCodec_dequeueInputBuffer(codec, 20_000) };
         if idx == INFO_TRY_AGAIN_LATER {
-            return Ok(());
+            return Ok(false);
         }
         if idx < 0 {
             bail!("dequeueInputBuffer {idx}");
@@ -697,7 +701,7 @@ impl HwDecoder {
         if let Some(sent) = host_send_us {
             stats.one_way.record_us(recv_us.saturating_sub(sent));
         }
-        Ok(())
+        Ok(true)
     }
 }
 
@@ -733,6 +737,7 @@ fn output_loop(
     rendered: Arc<AtomicU64>,
     latency: Arc<Mutex<DecodeLatency>>,
     queued: Arc<Mutex<VecDeque<(i64, Instant)>>>,
+    shared: crate::SharedHandle,
 ) {
     raise_display_priority();
     let mut info = AMediaCodecBufferInfo {
@@ -770,6 +775,11 @@ fn output_loop(
             stats.log_if_due();
         }
         rendered.fetch_add(1, Ordering::Relaxed);
+        // A picture reached the Surface, so an earlier decode failure is no
+        // longer what the user should see. Clearing it here (rather than on
+        // the next arriving frame) also covers a still desktop where the host
+        // stops sending after the first IDR.
+        crate::connect::clear_decode_error(&mut crate::lock_shared(&shared));
     }
 }
 

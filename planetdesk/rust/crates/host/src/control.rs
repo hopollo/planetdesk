@@ -52,12 +52,16 @@ fn apply(patch: SettingsPatch) {
         return;
     }
     let renamed = patch.device_name.is_some();
+    let update_mode_changed = patch.update_mode.is_some();
     crate::settings::update(|settings| {
         if let Some(value) = patch.allow_remote_control {
             settings.allow_remote_control = value;
         }
         if let Some(value) = patch.allow_file_transfer {
             settings.allow_file_transfer = value;
+        }
+        if let Some(value) = patch.multi_viewer {
+            settings.multi_viewer = value;
         }
         if let Some(value) = patch.auto_lock {
             settings.auto_lock = value;
@@ -86,16 +90,23 @@ fn apply(patch: SettingsPatch) {
                 _ => "auto".to_string(),
             };
         }
+        if let Some(value) = patch.update_mode {
+            settings.update_mode = crate::settings::normalize_update_mode(&value);
+        }
     });
     if renamed {
         crate::state::rename(crate::hostname());
         crate::cloud::republish();
+    }
+    if update_mode_changed {
+        crate::github_update::nudge();
     }
 }
 
 fn status() -> Status {
     let assist = crate::assist::snapshot();
     let settings = crate::settings::snapshot();
+    let update = crate::github_update::snapshot();
     Status {
         device_id: crate::assist::format_id(&crate::assist::id()),
         host_name: crate::hostname(),
@@ -107,6 +118,7 @@ fn status() -> Status {
         settings: SettingsView {
             allow_remote_control: settings.allow_remote_control,
             allow_file_transfer: settings.allow_file_transfer,
+            multi_viewer: settings.multi_viewer,
             auto_lock: settings.auto_lock,
             allow_power_control: settings.allow_power_control,
             prevent_sleep: settings.prevent_sleep,
@@ -115,6 +127,13 @@ fn status() -> Status {
             download_dir: settings.download_dir,
             language: settings.language,
             has_password: !settings.password_hash.is_empty(),
+            update_mode: crate::settings::normalize_update_mode(&settings.update_mode),
+        },
+        update: planetdesk_ipc::UpdateView {
+            state: update.state,
+            version: update.version,
+            percent: update.percent,
+            message: update.message,
         },
     }
 }
@@ -141,5 +160,16 @@ mod tests {
         let after = crate::settings::snapshot();
         assert_eq!(before.allow_remote_control, after.allow_remote_control);
         assert_eq!(before.password_hash, after.password_hash);
+    }
+
+    #[test]
+    fn status_reports_the_update_mode() {
+        let Status { settings, update, .. } = status();
+        assert!(matches!(settings.update_mode.as_str(), "auto" | "notify" | "off"));
+        assert!(matches!(
+            update.state.as_str(),
+            "idle" | "checking" | "downloading" | "ready" | "installing" | "error"
+        ));
+        assert!(update.percent <= 100);
     }
 }

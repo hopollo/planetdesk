@@ -65,6 +65,23 @@ pub(crate) async fn answer_offer_sink(
         .context("build webrtc peer connection")?;
     let pc: Arc<dyn PeerConnection> = Arc::new(pc);
 
+    // Controller gamepad states ride their own unordered, unreliable channel so
+    // a lost packet never head-of-line blocks a newer state behind it. Both
+    // sides create it out of band with the same id, so it is never announced
+    // in-band and `on_data_channel` stays filtered to the reliable channel.
+    let input = pc
+        .create_data_channel(
+            planetdesk_protocol::INPUT_CHANNEL_LABEL,
+            Some(webrtc::data_channel::RTCDataChannelInit {
+                ordered: false,
+                max_retransmits: Some(0),
+                negotiated: Some(planetdesk_protocol::INPUT_CHANNEL_ID),
+                ..Default::default()
+            }),
+        )
+        .await
+        .context("create webrtc input channel")?;
+
     pc.set_remote_description(RTCSessionDescription::offer(offer_sdp.to_string())?)
         .await
         .context("set webrtc offer")?;
@@ -132,7 +149,7 @@ pub(crate) async fn answer_offer_sink(
         }
     }
 
-    let io = crate::server::SessionIo::webrtc(peer_label, channel, pc);
+    let io = crate::server::SessionIo::webrtc(peer_label, channel, pc, Some(input));
     crate::server::spawn_session(io, cfg);
     Ok(())
 }

@@ -1,4 +1,4 @@
-﻿//! QUIC transport helpers shared by host and controller.
+//! QUIC transport helpers shared by host and controller.
 //!
 //! One bidirectional stream carries the framed message stream
 //! (`planetdesk_core::frame`); unreliable media will move to QUIC datagrams
@@ -81,6 +81,53 @@ impl Identity {
             .map_err(|e| anyhow!("key: {e}"))?;
         let cert_hash = cert_hash(&cert);
         Ok(Self {
+            cert,
+            key,
+            cert_hash,
+        })
+    }
+
+    /// Loads the identity saved at `path`, or mints one and saves it. Keeping
+    /// it across restarts means a phone that cached the pin before a host
+    /// restart or update still reaches the PC over the LAN.
+    pub fn load_or_generate(path: &std::path::Path) -> Result<Self> {
+        if let Ok(bytes) = std::fs::read(path) {
+            if let Some(identity) = Self::decode(&bytes) {
+                return Ok(identity);
+            }
+        }
+        let identity = Self::generate()?;
+        if let Some(parent) = path.parent() {
+            let _ = std::fs::create_dir_all(parent);
+        }
+        let _ = std::fs::write(path, identity.encode());
+        Ok(identity)
+    }
+
+    /// `u32 LE cert length | cert DER | PKCS#8 key DER`.
+    fn encode(&self) -> Vec<u8> {
+        let cert = self.cert.as_ref();
+        let key = self.key.secret_der();
+        let mut out = Vec::with_capacity(4 + cert.len() + key.len());
+        out.extend_from_slice(&(cert.len() as u32).to_le_bytes());
+        out.extend_from_slice(cert);
+        out.extend_from_slice(key);
+        out
+    }
+
+    fn decode(bytes: &[u8]) -> Option<Self> {
+        let len = u32::from_le_bytes(bytes.get(..4)?.try_into().ok()?) as usize;
+        let cert = bytes.get(4..4usize.checked_add(len)?)?;
+        let key = bytes.get(4 + len..)?;
+        if cert.is_empty() || key.is_empty() {
+            return None;
+        }
+        let cert = CertificateDer::from(cert.to_vec());
+        let key = PrivateKeyDer::try_from(key.to_vec()).ok()?;
+        // Reject a key that does not parse rather than failing at bind time.
+        rustls::crypto::ring::sign::any_supported_type(&key).ok()?;
+        let cert_hash = cert_hash(&cert);
+        Some(Self {
             cert,
             key,
             cert_hash,
@@ -258,5 +305,22 @@ mod tests {
     async fn a_pinned_client_endpoint_builds() {
         let identity = Identity::generate().unwrap();
         assert!(client_endpoint(&identity.cert_hash).is_ok());
+    }
+
+    #[test]
+    fn a_saved_identity_keeps_its_fingerprint_and_junk_is_replaced() {
+        let path = std::env::temp_dir().join(format!("pd-lan-id-{}.bin", std::process::id()));
+        let _ = std::fs::remove_file(&path);
+        let first = Identity::load_or_generate(&path).unwrap();
+        let again = Identity::load_or_generate(&path).unwrap();
+        assert_eq!(first.cert_hash, again.cert_hash);
+        std::fs::write(&path, b"garbage").unwrap();
+        let fresh = Identity::load_or_generate(&path).unwrap();
+        assert_ne!(fresh.cert_hash, first.cert_hash);
+        assert_eq!(
+            Identity::load_or_generate(&path).unwrap().cert_hash,
+            fresh.cert_hash
+        );
+        let _ = std::fs::remove_file(&path);
     }
 }

@@ -9,6 +9,9 @@ class Device {
     this.address = '127.0.0.1:47820',
     this.lanCertHash,
     this.lastSeen,
+    this.hostVersion,
+    this.mac,
+    this.broadcast,
     this.tags = const [],
   });
 
@@ -31,6 +34,16 @@ class Device {
   final String? lastSeen;
   final List<String> tags;
 
+  /// Version the PC published to the relay, if it reported one.
+  final String? hostVersion;
+
+  /// Wake-on-LAN target, published only while the PC has the setting on.
+  final String? mac;
+  final String? broadcast;
+
+  /// True when the app can try to wake this PC.
+  bool get canWake => !online && (mac?.isNotEmpty ?? false);
+
   Map<String, dynamic> toJson() => {
         'id': id,
         if (relayId != null) 'relayId': relayId,
@@ -40,6 +53,9 @@ class Device {
         'address': address,
         if (lanCertHash != null) 'lanCertHash': lanCertHash,
         if (lastSeen != null) 'lastSeen': lastSeen,
+        if (hostVersion != null) 'hostVersion': hostVersion,
+        if (mac != null) 'mac': mac,
+        if (broadcast != null) 'broadcast': broadcast,
         'tags': tags,
       };
 
@@ -52,6 +68,9 @@ class Device {
         address: json['address'] as String? ?? '127.0.0.1:47820',
         lanCertHash: json['lanCertHash'] as String?,
         lastSeen: json['lastSeen'] as String?,
+        hostVersion: json['hostVersion'] as String?,
+        mac: json['mac'] as String?,
+        broadcast: json['broadcast'] as String?,
         tags: (json['tags'] as List?)?.cast<String>() ?? const [],
       );
 
@@ -64,6 +83,47 @@ class Device {
 }
 
 enum IconLike { desktop, laptop, phone, device }
+
+/// Oldest PC host build this app expects. A PC reporting a version below this
+/// gets an update hint on its device card. A PC reporting no version is left
+/// alone: the released 0.1.14 host does not publish one yet, so flagging it
+/// would nag every up-to-date user.
+const kMinHostVersion = '0.1.14';
+
+List<int>? _versionParts(String value) {
+  var text = value.trim();
+  if (text.isEmpty) return null;
+  if (text.startsWith('v') || text.startsWith('V')) text = text.substring(1);
+  final cut = text.indexOf(RegExp(r'[-+]'));
+  if (cut >= 0) text = text.substring(0, cut);
+  final parts = text.split('.');
+  final numbers = <int>[];
+  for (final part in parts) {
+    final n = int.tryParse(part);
+    if (n == null) return null;
+    numbers.add(n);
+  }
+  return numbers;
+}
+
+int _compareVersions(List<int> a, List<int> b) {
+  final len = a.length > b.length ? a.length : b.length;
+  for (var i = 0; i < len; i++) {
+    final av = i < a.length ? a[i] : 0;
+    final bv = i < b.length ? b[i] : 0;
+    if (av != bv) return av < bv ? -1 : 1;
+  }
+  return 0;
+}
+
+/// True when [hostVersion] is unreadable or older than [kMinHostVersion].
+/// Missing means unknown, not old.
+bool hostNeedsUpdate(String? hostVersion) {
+  if (hostVersion == null || hostVersion.trim().isEmpty) return false;
+  final parts = _versionParts(hostVersion);
+  if (parts == null) return true;
+  return _compareVersions(parts, _versionParts(kMinHostVersion)!) < 0;
+}
 
 /// A sheet or screen to open as soon as a session is connected. The desktop
 /// device card uses this so "File transfer" and "Terminal" start the session

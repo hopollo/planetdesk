@@ -31,7 +31,15 @@ mod platform {
     use std::collections::HashMap;
     use std::sync::mpsc::{self, Sender};
     use std::sync::OnceLock;
+    use std::time::{Duration, Instant};
     use tracing::{debug, warn};
+
+    /// Consecutive update failures that mean the virtual pad is gone and must
+    /// be replugged instead of silently dropping every later report.
+    const MAX_UPDATE_FAILURES: u32 = 10;
+    /// Driver setup can fail while ViGEmBus is still coming up; never hammer it
+    /// more than once per second for the same pad index.
+    const CONNECT_RETRY_DELAY: Duration = Duration::from_secs(1);
 
     struct Command {
         index: u32,
@@ -85,32 +93,65 @@ mod platform {
 
     fn run(rx: mpsc::Receiver<Command>) {
         let mut pads: HashMap<u32, vigem_client::XTarget> = HashMap::new();
+        let mut failures: HashMap<u32, u32> = HashMap::new();
+        let mut last_connect: HashMap<u32, Instant> = HashMap::new();
         while let Ok(cmd) = rx.recv() {
             let Some(report) = cmd.report else {
                 // Dropping the targets unplugs them and removes the devices.
                 pads.clear();
+                failures.clear();
+                last_connect.clear();
                 continue;
             };
 
             if !pads.contains_key(&cmd.index) {
+                let now = Instant::now();
+                if last_connect
+                    .get(&cmd.index)
+                    .is_some_and(|last| now.duration_since(*last) < CONNECT_RETRY_DELAY)
+                {
+                    continue;
+                }
                 match connect_pad() {
                     Ok(pad) => {
                         debug!(index = cmd.index, "virtual gamepad plugged in");
+                        failures.remove(&cmd.index);
+                        last_connect.remove(&cmd.index);
                         pads.insert(cmd.index, pad);
                     }
                     Err(e) => {
                         warn!(index = cmd.index, error = %e, "virtual gamepad unavailable");
+                        last_connect.insert(cmd.index, now);
                         continue;
                     }
                 }
             }
 
-            if let Some(pad) = pads.get_mut(&cmd.index) {
-                if let Err(e) = pad.update(&report) {
-                    // The driver is not ready right after plug-in; the next
-                    // snapshot in a few milliseconds will land.
-                    debug!(index = cmd.index, error = %e, "gamepad update skipped");
+            let outcome = pads.get_mut(&cmd.index).map(|pad| pad.update(&report));
+            match outcome {
+                Some(Ok(())) => {
+                    failures.remove(&cmd.index);
                 }
+                Some(Err(e)) => {
+                    // The driver is not ready right after plug-in; the next
+                    // snapshot in a few milliseconds will land. A run of
+                    // failures means the pad was lost, so drop it and let the
+                    // next report plug in a fresh one.
+                    debug!(index = cmd.index, error = %e, "gamepad update skipped");
+                    let count = failures.entry(cmd.index).or_insert(0);
+                    *count += 1;
+                    if *count >= MAX_UPDATE_FAILURES {
+                        warn!(
+                            index = cmd.index,
+                            failures = *count,
+                            "virtual gamepad lost; replugging on the next report"
+                        );
+                        pads.remove(&cmd.index);
+                        failures.remove(&cmd.index);
+                        last_connect.insert(cmd.index, Instant::now());
+                    }
+                }
+                None => {}
             }
         }
     }

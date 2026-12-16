@@ -376,7 +376,7 @@ class _VirtualMouseState extends State<VirtualMouse> {
   }
 }
 
-/// Dark glass with a blue accent, after StarDesk's pointer-mode drawables
+/// Dark glass with a blue accent, in the style of pointer-mode drawables
 /// (#444444 at 40% bodies, #3A7BFC pressed state, white-on-dark strokes).
 class _Palette {
   static const glass = Color(0x8C2B2E33);
@@ -574,7 +574,7 @@ class _MousePainter extends CustomPainter {
     );
   }
 
-  /// StarDesk's pointer outline (ic_mouse_pointer, 24-unit viewport, tip at
+  /// Pointer outline (ic_mouse_pointer, 24-unit viewport, tip at
   /// 0.5,0.574), scaled up a touch and anchored so the tip is the origin.
   void _paintCursor(Canvas canvas) {
     const s = 1.35;

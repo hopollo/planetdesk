@@ -32,7 +32,7 @@ install locations. You can also compile manually:
 ISCC.exe planetdesk.iss
 ```
 
-The output lands in `planetdesk\dist\installer\PlanetDesk-Setup-0.1.0.exe`.
+The output lands in `planetdesk\dist\installer\PlanetDesk-Setup-<version>.exe` (version from `rust/Cargo.toml` + `planetdesk.iss`, keep both in sync).
 
 ## Service CLI
 

@@ -1,4 +1,4 @@
-﻿//! Rendezvous client for the PlanetDesk signaling relay.
+//! Rendezvous client for the PlanetDesk signaling relay.
 //!
 //! The relay is a blind router: it pairs a controller with the host that
 //! registered a public device ID and forwards opaque signaling blobs between
@@ -59,6 +59,9 @@ pub struct DeviceInfo {
     pub mac: String,
     #[serde(default)]
     pub broadcast: String,
+    /// Host program version (`CARGO_PKG_VERSION`), empty for older builds.
+    #[serde(default)]
+    pub version: String,
 }
 
 /// One row of the pushed device list. `online` is true only while the host's
@@ -121,6 +124,11 @@ pub enum ClientMsg {
     Dial {
         device_id: String,
     },
+    /// Asks the relay to wake one of this account's PCs through another online
+    /// host that reported the same LAN broadcast address.
+    Wake {
+        device_id: String,
+    },
 }
 
 #[derive(Debug, Clone, Serialize, Deserialize)]
@@ -160,6 +168,20 @@ pub enum ServerMsg {
     Renamed {
         id: String,
         name: String,
+    },
+    /// Sent by the relay to an online host on the same subnet as a sleeping
+    /// account device. The host broadcasts the magic packet on its own LAN.
+    Wake {
+        device_id: String,
+        mac: String,
+        broadcast: String,
+    },
+    /// The outcome of a controller's wake request.
+    WakeResult {
+        device_id: String,
+        sent: bool,
+        #[serde(default)]
+        message: String,
     },
 }
 
@@ -374,6 +396,7 @@ mod tests {
                 lan_cert_hash: String::new(),
                 mac: "aa:bb".into(),
                 broadcast: "10.0.0.255".into(),
+                version: "0.1.14".into(),
             },
         })
         .unwrap();
@@ -411,6 +434,13 @@ mod tests {
             "dial"
         );
         assert_eq!(
+            serde_json::to_value(ClientMsg::Wake {
+                device_id: "1".into()
+            })
+            .unwrap()["t"],
+            "wake"
+        );
+        assert_eq!(
             serde_json::to_value(ServerMsg::Authed { uid: "u".into() }).unwrap()["t"],
             "authed"
         );
@@ -426,6 +456,33 @@ mod tests {
             .unwrap()["t"],
             "renamed"
         );
+        assert_eq!(
+            serde_json::to_value(ServerMsg::Wake {
+                device_id: "1".into(),
+                mac: "AA:BB:CC:DD:EE:FF".into(),
+                broadcast: "10.0.0.255".into(),
+            })
+            .unwrap()["t"],
+            "wake"
+        );
+        assert_eq!(
+            serde_json::to_value(ServerMsg::WakeResult {
+                device_id: "1".into(),
+                sent: true,
+                message: String::new(),
+            })
+            .unwrap()["t"],
+            "wakeresult"
+        );
+    }
+
+    #[test]
+    fn old_devices_without_a_version_load_with_an_empty_one() {
+        let info: DeviceInfo = serde_json::from_str(
+            r#"{"id":"123456789","name":"Studio","os":"windows"}"#,
+        )
+        .unwrap();
+        assert_eq!(info.version, "");
     }
 
     #[test]
@@ -433,7 +490,9 @@ mod tests {
         assert_eq!(clean_device_name("  Studio\n"), "Studio");
         assert_eq!(clean_device_name("   "), "Unknown PC");
         assert_eq!(
-            clean_device_name(&"x".repeat(MAX_DEVICE_NAME_LEN + 10)).chars().count(),
+            clean_device_name(&"x".repeat(MAX_DEVICE_NAME_LEN + 10))
+                .chars()
+                .count(),
             MAX_DEVICE_NAME_LEN
         );
         assert!(valid_device_key("abc-123"));

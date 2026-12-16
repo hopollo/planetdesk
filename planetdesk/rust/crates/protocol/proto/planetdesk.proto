@@ -51,6 +51,9 @@ message Envelope {
 
     AudioControl audio_control = 100;
     VirtualDisplay virtual_display = 101;
+    // Controller microphone played on the host as a Windows mic (VB-CABLE).
+    MicAudio mic_audio = 102;
+    MicState mic_state = 103;
 
     TerminalOpen terminal_open = 110;
     TerminalInput terminal_input = 111;
@@ -70,7 +73,35 @@ message Envelope {
     // installer it uploaded, and the host advertises its own installer.
     UpdateApply update_apply = 124;
     UpdateOffer update_offer = 125;
+
+    // Multi-viewer: a view-only connection asks for control, the host shows
+    // the prompt to the active controller and relays the answer.
+    ControlRequest control_request = 140;
+    ControlRequestNotice control_request_notice = 141;
+    ControlResponse control_response = 142;
+    ControlResult control_result = 143;
   }
+}
+
+// Viewer -> host. Requests the active controller's input role.
+message ControlRequest {}
+
+// Host -> active controller. `request_id` is echoed in ControlResponse.
+message ControlRequestNotice {
+  uint64 request_id = 1;
+  string viewer_name = 2;
+}
+
+// Controller -> host. Accepting hands control to the requesting viewer.
+message ControlResponse {
+  uint64 request_id = 1;
+  bool accepted = 2;
+}
+
+// Host -> viewer. Result of its ControlRequest.
+message ControlResult {
+  bool accepted = 1;
+  string message = 2;
 }
 
 // Controller -> host. `path` must point inside the host update folder; the
@@ -134,6 +165,19 @@ message AudioControl {
   bool enabled = 1;
 }
 
+// One 20 ms, 48 kHz mono Opus packet from the controller's microphone.
+// An empty packet means the controller stopped its microphone.
+message MicAudio {
+  bytes opus = 1;
+}
+
+// Host answer to the first MicAudio packet and to a stop: whether the voice
+// reaches a Windows microphone, and why not.
+message MicState {
+  bool ready = 1;
+  string message = 2;
+}
+
 // Asks the host to create a virtual monitor that matches the controller's own
 // panel. Disabling it removes the monitor again and puts the stream back on a
 // physical display. Width/height/refresh 0 mean "host decides".
@@ -176,6 +220,10 @@ message Capabilities {
   // True when this install carries `{app}\setup\PlanetDesk-Setup.exe` and can
   // hand it to the peer.
   bool can_self_update = 8;
+  // True when the host admitted this connection as an additional viewer.
+  // Viewers receive the controller's video and audio stream but cannot send
+  // input until the active controller hands control over.
+  bool view_only = 9;
 }
 
 message Ping { uint64 sent_us = 1; }
@@ -383,7 +431,11 @@ message ProcessList { repeated ProcessInfo processes = 1; }
 
 // ---- privacy / draw ----
 
-message PrivacyScreenSet { bool enabled = 1; string message = 2; }
+message PrivacyScreenSet {
+  bool enabled = 1;
+  string message = 2;
+  bool block_input = 3;
+}
 
 // Controller draws its own pointer (on-screen mouse): the host stops blending
 // the real pointer into the video so there is no lagging duplicate.

@@ -1,4 +1,4 @@
-﻿//! Browser transport: a TLS WebSocket that behaves like the PC app's relay
+//! Browser transport: a TLS WebSocket that behaves like the PC app's relay
 //! socket.
 //!
 //! The website cannot open a raw TCP socket and cannot reach a PC on a private
@@ -305,15 +305,22 @@ async fn negotiate(
     if host_peer == peer_id {
         return Err("cannot dial this connection".into());
     }
-    send_json(out, &ServerMsg::Found { peer: host_peer.clone() })
-        .await
-        .map_err(|_| "connection closed".to_string())?;
+    send_json(
+        out,
+        &ServerMsg::Found {
+            peer: host_peer.clone(),
+        },
+    )
+    .await
+    .map_err(|_| "connection closed".to_string())?;
 
     // The browser relay peer and the host may now signal each other, and only
     // them, while this session lasts.
     crate::link_peers(ctx, peer_id, &host_peer).await;
 
-    let mut peer = BrowserPeer::new().await.map_err(|error| error.to_string())?;
+    let mut peer = BrowserPeer::new()
+        .await
+        .map_err(|error| error.to_string())?;
     let offer = match peer.offer().await {
         Ok(offer) => offer,
         Err(error) => {
@@ -699,6 +706,7 @@ mod tests {
             lan_cert_hash: String::new(),
             mac: String::new(),
             broadcast: String::new(),
+            version: String::new(),
         }
     }
 
@@ -717,7 +725,13 @@ mod tests {
     async fn a_browser_cannot_publish_a_device() {
         let addr = relay().await;
         let mut socket = signed_in(addr, "alice").await;
-        send(&mut socket, ClientMsg::Publish { device: device("d1", "Desk") }).await;
+        send(
+            &mut socket,
+            ClientMsg::Publish {
+                device: device("d1", "Desk"),
+            },
+        )
+        .await;
         match recv(&mut socket).await {
             ServerMsg::Error { message } => assert!(message.contains("cannot publish")),
             other => panic!("unexpected {other:?}"),
@@ -728,7 +742,13 @@ mod tests {
     async fn a_bad_token_is_refused_and_the_socket_stays_usable_for_a_retry() {
         let addr = relay().await;
         let mut socket = browser(addr).await;
-        send(&mut socket, ClientMsg::Auth { id_token: "nope".into() }).await;
+        send(
+            &mut socket,
+            ClientMsg::Auth {
+                id_token: "nope".into(),
+            },
+        )
+        .await;
         match recv(&mut socket).await {
             ServerMsg::Error { message } => assert!(message.contains("authentication failed")),
             other => panic!("unexpected {other:?}"),
@@ -822,7 +842,9 @@ mod tests {
         let mut socket = signed_in(addr, "alice").await;
         let huge = "x".repeat(MAX_LINE_LEN + 1);
         socket
-            .send(Message::Text(format!("{{\"t\":\"rename\",\"id\":\"d1\",\"name\":\"{huge}\"}}")))
+            .send(Message::Text(format!(
+                "{{\"t\":\"rename\",\"id\":\"d1\",\"name\":\"{huge}\"}}"
+            )))
             .await
             .expect("send");
         match recv(&mut socket).await {
@@ -837,7 +859,10 @@ mod tests {
             Some(Ok(Message::Text(_))) => false,
             Some(other) => panic!("unexpected {other:?}"),
         };
-        assert!(closed, "the relay must drop a socket that sent an overlong line");
+        assert!(
+            closed,
+            "the relay must drop a socket that sent an overlong line"
+        );
     }
 
     #[tokio::test]
@@ -895,4 +920,3 @@ mod tests {
         }
     }
 }
-

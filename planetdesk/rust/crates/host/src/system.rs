@@ -94,32 +94,19 @@ mod imp {
     pub const VK_TAB: u8 = 0x09;
     pub const VK_D: u8 = 0x44;
     const VK_VOLUME_MUTE: u8 = 0xAD;
-    const KEYEVENTF_KEYUP: u32 = 0x0002;
     const ES_CONTINUOUS: u32 = 0x8000_0000;
     const ES_SYSTEM_REQUIRED: u32 = 0x0000_0001;
     const ES_DISPLAY_REQUIRED: u32 = 0x0000_0002;
-    const MOUSEEVENTF_MOVE: u32 = 0x0001;
 
     #[allow(non_snake_case)]
     extern "system" {
-        fn keybd_event(vk: u8, scan: u8, flags: u32, extra: usize);
-        fn mouse_event(flags: u32, dx: i32, dy: i32, data: u32, extra: usize);
         fn LockWorkStation() -> i32;
         fn SetThreadExecutionState(flags: u32) -> u32;
     }
 
     /// Presses a modifier, taps a key, releases the modifier.
     pub fn chord(modifiers: &[u8], key: u8, _what: &str) {
-        unsafe {
-            for m in modifiers {
-                keybd_event(*m, 0, 0, 0);
-            }
-            keybd_event(key, 0, 0, 0);
-            keybd_event(key, 0, KEYEVENTF_KEYUP, 0);
-            for m in modifiers.iter().rev() {
-                keybd_event(*m, 0, KEYEVENTF_KEYUP, 0);
-            }
-        }
+        crate::inject::chord(modifiers, key);
     }
 
     pub fn lock() -> Result<(), String> {
@@ -133,10 +120,7 @@ mod imp {
     }
 
     pub fn volume_mute() {
-        unsafe {
-            keybd_event(VK_VOLUME_MUTE, 0, 0, 0);
-            keybd_event(VK_VOLUME_MUTE, 0, KEYEVENTF_KEYUP, 0);
-        }
+        crate::inject::tap_key(VK_VOLUME_MUTE);
     }
 
     /// Applies or clears the sleep request for the calling thread.
@@ -158,12 +142,11 @@ mod imp {
     /// touched the PC. A one-pixel jiggle counts as user input, which is what
     /// actually powers the panel back up; the execution state alone does not.
     pub fn keep_display_on() {
-        // SAFETY: plain bitmask / relative move of one pixel and back.
+        // SAFETY: plain bitmask.
         unsafe {
             SetThreadExecutionState(ES_CONTINUOUS | ES_DISPLAY_REQUIRED | ES_SYSTEM_REQUIRED);
-            mouse_event(MOUSEEVENTF_MOVE, 1, 0, 0, 0);
-            mouse_event(MOUSEEVENTF_MOVE, -1, 0, 0, 0);
         }
+        crate::inject::jiggle_pointer();
     }
 
     pub fn launch(exe: &str) -> Result<(), String> {

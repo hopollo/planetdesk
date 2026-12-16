@@ -245,6 +245,21 @@ async fn link(address: &str) -> Result<Outcome> {
                         crate::settings::update(|settings| settings.device_name = name.clone());
                         state::rename(name);
                     }
+                    ServerMsg::Wake {
+                        device_id,
+                        mac,
+                        broadcast,
+                    } => {
+                        if !crate::settings::allow_remote_boot_enabled() {
+                            debug!(%device_id, "ignoring relay wake: remote boot is off");
+                            continue;
+                        }
+                        if crate::wol::send_magic_packet(&mac, &broadcast) {
+                            info!(%device_id, "relay wake magic packet sent on the LAN");
+                        } else {
+                            warn!(%device_id, "relay wake packet could not be sent");
+                        }
+                    }
                     ServerMsg::Joined { peer } => debug!(%peer, "controller joined"),
                     ServerMsg::Error { message } => {
                         bail!("relay error: {message}");
@@ -301,6 +316,7 @@ fn publish(sender: &Sender, address: &str) -> Result<()> {
         lan_cert_hash: LAN_CERT_HASH.get().cloned().unwrap_or_default(),
         mac: wake.mac,
         broadcast: wake.broadcast,
+        version: env!("CARGO_PKG_VERSION").to_string(),
     };
     sender.send(ClientMsg::Publish { device })
 }

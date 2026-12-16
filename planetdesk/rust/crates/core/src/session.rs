@@ -62,7 +62,9 @@ impl SessionConfig {
             | features::HEVC
             | features::AUDIO_OPUS
             | features::DRAW
-            | features::UPDATE;
+            | features::UPDATE
+            | features::MIC
+            | features::MULTI_VIEWER;
         Capabilities {
             feature_bits: bits,
             features: vec![
@@ -79,6 +81,8 @@ impl SessionConfig {
                 "audio_opus".into(),
                 "draw".into(),
                 "update".into(),
+                "multi_viewer".into(),
+                "mic".into(),
             ],
             max_fps: 144,
             max_width: 3840,
@@ -88,6 +92,7 @@ impl SessionConfig {
             // these empty/false and is simply not prompted.
             host_version: env!("CARGO_PKG_VERSION").to_string(),
             can_self_update: false,
+            view_only: false,
         }
     }
 }

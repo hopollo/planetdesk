@@ -17,9 +17,9 @@ use planetdesk_core::discovery::{self, HostInfo};
 
 use crate::i18n::{tr, Key, Lang};
 
-const CARD: Color32 = Color32::from_rgb(20, 28, 48);
-const BORDER: Color32 = Color32::from_rgb(38, 50, 76);
-const MUTED: Color32 = Color32::from_rgb(138, 147, 178);
+const CARD: Color32 = Color32::from_rgb(18, 30, 58);
+const BORDER: Color32 = Color32::from_rgb(36, 56, 100);
+const MUTED: Color32 = Color32::from_rgb(140, 160, 200);
 const WARNING: Color32 = Color32::from_rgb(240, 180, 110);
 
 /// A validated pair plus where the session should dial.
@@ -115,7 +115,7 @@ impl AssistPanel {
                         .add_enabled(
                             !self.searching,
                             egui::Button::new(label)
-                                .fill(Color32::from_rgb(34, 52, 88))
+                                .fill(Color32::from_rgb(28, 58, 128))
                                 .corner_radius(CornerRadius::same(8)),
                         )
                         .clicked()

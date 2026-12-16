@@ -21,7 +21,7 @@ pub fn sps_dimensions(au: &[u8]) -> Option<(u32, u32)> {
 }
 
 /// Splits an Annex-B buffer into NAL units, start codes removed.
-fn nal_units(au: &[u8]) -> Vec<&[u8]> {
+pub(crate) fn nal_units(au: &[u8]) -> Vec<&[u8]> {
     let mut out: Vec<&[u8]> = Vec::new();
     let mut start: Option<usize> = None;
     let mut i = 0;

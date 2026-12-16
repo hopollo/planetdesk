@@ -1,4 +1,4 @@
-﻿//! In-memory device registry with a debounced JSON file behind it.
+//! In-memory device registry with a debounced JSON file behind it.
 //!
 //! The relay owns presence now, so the Firestore read/write budget is zero for
 //! PCs. The registry is plain data and knows nothing about sockets: the server
@@ -53,6 +53,16 @@ pub fn now_secs() -> u64 {
         .unwrap_or(0)
 }
 
+/// One resolved relay-side wake path: the online sibling host that should
+/// broadcast the target's magic packet.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct WakeRoute {
+    pub helper_peer: String,
+    pub device_id: String,
+    pub mac: String,
+    pub broadcast: String,
+}
+
 impl Registry {
     /// Opens the registry, loading `path` when it exists. A corrupt file is
     /// ignored (with a warning) rather than stopping the relay, because stale
@@ -66,10 +76,14 @@ impl Registry {
             match std::fs::read_to_string(&path) {
                 Ok(text) => match serde_json::from_str::<Persisted>(&text) {
                     Ok(saved) => registry.load(saved),
-                    Err(e) => tracing::warn!(path = %path.display(), error = %e, "ignoring corrupt relay state"),
+                    Err(e) => {
+                        tracing::warn!(path = %path.display(), error = %e, "ignoring corrupt relay state")
+                    }
                 },
                 Err(e) if e.kind() == std::io::ErrorKind::NotFound => {}
-                Err(e) => tracing::warn!(path = %path.display(), error = %e, "relay state unreadable"),
+                Err(e) => {
+                    tracing::warn!(path = %path.display(), error = %e, "relay state unreadable")
+                }
             }
         }
         registry
@@ -107,7 +121,12 @@ impl Registry {
         info.name = clean_device_name(&info.name);
         info.os = info.os.trim().chars().take(32).collect();
         info.address = info.address.trim().chars().take(64).collect();
-        info.webtransport_cert_hash = info.webtransport_cert_hash.trim().chars().take(128).collect();
+        info.webtransport_cert_hash = info
+            .webtransport_cert_hash
+            .trim()
+            .chars()
+            .take(128)
+            .collect();
         // Only a real fingerprint is republished: a host that sends anything
         // else simply has no LAN pin, and controllers take the relay path.
         info.lan_cert_hash = match planetdesk_core::quic::parse_hash(&info.lan_cert_hash) {
@@ -116,15 +135,14 @@ impl Registry {
         };
         info.mac = info.mac.trim().chars().take(32).collect();
         info.broadcast = info.broadcast.trim().chars().take(64).collect();
+        info.version = info.version.trim().chars().take(32).collect();
 
         let devices = self.accounts.entry(uid.to_string()).or_default();
-        if let Some(entry) = devices.get(&info.id) {
-            if let Some(owner) = &entry.online_peer {
-                if owner != peer {
-                    return Err("this device is online from another connection".into());
-                }
-            }
-        } else if devices.len() >= MAX_DEVICES_PER_ACCOUNT {
+        // A newer connection from the same account takes the device over. The
+        // old one is almost always a socket that died with a sleep or a network
+        // change and that the relay has not noticed yet; refusing the new one
+        // kept the PC offline until TCP gave up, hours later.
+        if !devices.contains_key(&info.id) && devices.len() >= MAX_DEVICES_PER_ACCOUNT {
             return Err(format!(
                 "this account already has {MAX_DEVICES_PER_ACCOUNT} devices"
             ));
@@ -202,12 +220,9 @@ impl Registry {
             })
             .collect();
         rows.sort_by(|a, b| {
-            b.online.cmp(&a.online).then_with(|| {
-                a.info
-                    .name
-                    .to_lowercase()
-                    .cmp(&b.info.name.to_lowercase())
-            })
+            b.online
+                .cmp(&a.online)
+                .then_with(|| a.info.name.to_lowercase().cmp(&b.info.name.to_lowercase()))
         });
         rows
     }
@@ -218,6 +233,38 @@ impl Registry {
         let entry = self.accounts.get(uid)?.get(device_id)?;
         let peer = entry.online_peer.clone()?;
         Some((entry.info.clone(), peer))
+    }
+
+    /// Resolves a wake request inside one account. The target must have a MAC
+    /// and broadcast address persisted from its last publish, and another
+    /// online device of the same account must report the same broadcast subnet
+    /// so it can send the magic packet locally.
+    pub fn wake_route(&self, uid: &str, device_id: &str) -> Result<WakeRoute, String> {
+        let devices = self
+            .accounts
+            .get(uid)
+            .ok_or_else(|| "device is not available".to_string())?;
+        let target = devices
+            .get(device_id)
+            .ok_or_else(|| "device is not available".to_string())?;
+        if target.info.mac.is_empty() || target.info.broadcast.is_empty() {
+            return Err("this device has no wake address".into());
+        }
+        let helper = devices
+            .values()
+            .filter(|entry| {
+                entry.info.id != target.info.id
+                    && entry.online_peer.is_some()
+                    && entry.info.broadcast == target.info.broadcast
+            })
+            .min_by(|a, b| a.info.id.cmp(&b.info.id))
+            .ok_or_else(|| "no online device is on the same network".to_string())?;
+        Ok(WakeRoute {
+            helper_peer: helper.online_peer.clone().expect("checked above"),
+            device_id: target.info.id.clone(),
+            mac: target.info.mac.clone(),
+            broadcast: target.info.broadcast.clone(),
+        })
     }
 
     /// Writes the file if anything changed. Called from a slow timer so a
@@ -281,11 +328,22 @@ mod tests {
             lan_cert_hash: String::new(),
             mac: String::new(),
             broadcast: String::new(),
+            version: String::new(),
         }
     }
 
     fn temp_state() -> PathBuf {
         std::env::temp_dir().join(format!("pd-relay-test-{}.json", rand::random::<u64>()))
+    }
+
+    #[test]
+    fn version_is_trimmed_and_bounded() {
+        let mut registry = Registry::open(None);
+        let mut info = device("111111111", "Studio");
+        info.version = format!("  {}  ", "1".repeat(40));
+        let accepted = registry.publish("uid-a", "peer-1", info).unwrap();
+        assert_eq!(accepted.version, "1".repeat(32));
+        assert_eq!(registry.list("uid-a")[0].info.version, "1".repeat(32));
     }
 
     #[test]
@@ -307,19 +365,19 @@ mod tests {
     }
 
     #[test]
-    fn another_connection_cannot_take_a_live_device() {
+    fn a_newer_connection_takes_over_a_device() {
         let mut registry = Registry::open(None);
         registry
             .publish("uid-a", "peer-1", device("111111111", "Studio"))
             .unwrap();
-        let err = registry
-            .publish("uid-a", "peer-2", device("111111111", "Squatter"))
-            .unwrap_err();
-        assert!(err.contains("another connection"), "{err}");
-        // The same connection may refresh its own entry.
         registry
-            .publish("uid-a", "peer-1", device("111111111", "Renamed"))
+            .publish("uid-a", "peer-2", device("111111111", "Studio"))
             .unwrap();
+        // The dead link closing later must not mark the device offline.
+        registry.unpublish("uid-a", "peer-1", "111111111");
+        assert!(registry.list("uid-a")[0].online);
+        registry.unpublish("uid-a", "peer-2", "111111111");
+        assert!(!registry.list("uid-a")[0].online);
     }
 
     #[test]
@@ -356,12 +414,66 @@ mod tests {
     }
 
     #[test]
+    fn wake_routes_only_to_an_online_same_account_host_on_the_same_subnet() {
+        let mut registry = Registry::open(None);
+        let mut sleeping = device("111111111", "Sleeping");
+        sleeping.mac = "AA:BB:CC:DD:EE:FF".into();
+        sleeping.broadcast = "10.0.0.255".into();
+        registry.publish("uid-a", "peer-sleep", sleeping).unwrap();
+        registry.unpublish("uid-a", "peer-sleep", "111111111");
+
+        let mut online = device("222222222", "Helper");
+        online.mac = "11:22:33:44:55:66".into();
+        online.broadcast = "10.0.0.255".into();
+        registry.publish("uid-a", "peer-helper", online).unwrap();
+
+        let mut other_subnet = device("333333333", "Elsewhere");
+        other_subnet.mac = "22:33:44:55:66:77".into();
+        other_subnet.broadcast = "10.0.1.255".into();
+        registry.publish("uid-a", "peer-other", other_subnet).unwrap();
+
+        let route = registry.wake_route("uid-a", "111111111").unwrap();
+        assert_eq!(route.helper_peer, "peer-helper");
+        assert_eq!(route.device_id, "111111111");
+        assert_eq!(route.mac, "AA:BB:CC:DD:EE:FF");
+        assert_eq!(route.broadcast, "10.0.0.255");
+
+        // Another account can never resolve or use this account's helper.
+        assert!(registry.wake_route("uid-b", "111111111").is_err());
+    }
+
+    #[test]
+    fn wake_requires_a_saved_address_and_an_online_same_subnet_helper() {
+        let mut registry = Registry::open(None);
+        registry
+            .publish("uid-a", "peer-a", device("111111111", "No address"))
+            .unwrap();
+        registry.unpublish("uid-a", "peer-a", "111111111");
+        assert!(registry
+            .wake_route("uid-a", "111111111")
+            .unwrap_err()
+            .contains("no wake address"));
+
+        let mut sleeping = device("111111111", "Sleeping");
+        sleeping.mac = "AA:BB:CC:DD:EE:FF".into();
+        sleeping.broadcast = "10.0.0.255".into();
+        registry.publish("uid-a", "peer-a", sleeping).unwrap();
+        registry.unpublish("uid-a", "peer-a", "111111111");
+        assert!(registry
+            .wake_route("uid-a", "111111111")
+            .unwrap_err()
+            .contains("same network"));
+    }
+
+    #[test]
     fn rename_is_pushed_as_the_cleaned_name() {
         let mut registry = Registry::open(None);
         registry
             .publish("uid-a", "peer-a", device("111111111", "A"))
             .unwrap();
-        let name = registry.rename("uid-a", "111111111", "  Living room\n").unwrap();
+        let name = registry
+            .rename("uid-a", "111111111", "  Living room\n")
+            .unwrap();
         assert_eq!(name, "Living room");
         assert_eq!(registry.list("uid-a")[0].info.name, "Living room");
     }

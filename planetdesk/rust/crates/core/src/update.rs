@@ -23,7 +23,9 @@ pub fn host_update_dir() -> PathBuf {
 /// `%PROGRAMDATA%` is the host's in every normal Windows install, and this is
 /// the fallback the host uses when the variable is missing.
 pub fn default_host_update_dir() -> PathBuf {
-    PathBuf::from("C:\\ProgramData").join("PlanetDesk").join("update")
+    PathBuf::from("C:\\ProgramData")
+        .join("PlanetDesk")
+        .join("update")
 }
 
 /// `%LOCALAPPDATA%\PlanetDesk\update`, where this PC downloads the host's
@@ -39,10 +41,7 @@ pub fn local_update_dir() -> PathBuf {
 /// installer so every install can hand its own version to a peer.
 pub fn bundled_setup_path() -> Option<PathBuf> {
     let exe = std::env::current_exe().ok()?;
-    let candidate = exe
-        .parent()?
-        .join(SETUP_SUBDIR)
-        .join(SETUP_NAME);
+    let candidate = exe.parent()?.join(SETUP_SUBDIR).join(SETUP_NAME);
     candidate.is_file().then_some(candidate)
 }
 
@@ -150,17 +149,17 @@ mod tests {
         let sibling = dir.parent().unwrap().join("elsewhere.exe");
         assert!(!path_within(&dir, &sibling));
         assert!(!path_within(&dir, &dir.join("..").join("elsewhere.exe")));
-        assert!(!path_within(&dir, Path::new(
-            "C:\\Windows\\System32\\cmd.exe"
-        )));
+        assert!(!path_within(
+            &dir,
+            Path::new("C:\\Windows\\System32\\cmd.exe")
+        ));
         std::fs::remove_dir_all(&dir).unwrap();
     }
 
     #[test]
     fn hashes_match_the_known_sha256() {
         // SHA-256("abc")
-        let expected =
-            "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
+        let expected = "ba7816bf8f01cfea414140de5dae2223b00361a396177a9cb410ff61f20015ad";
         let hex: String = sha256(b"abc").iter().map(|b| format!("{b:02x}")).collect();
         assert_eq!(hex, expected);
     }

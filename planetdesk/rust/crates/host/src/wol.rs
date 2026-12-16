@@ -16,13 +16,12 @@ pub struct WakeInfo {
 
 impl WakeInfo {
     /// `6 * 0xFF` followed by the MAC sixteen times: the standard magic packet.
-    /// The host only advertises the address; the controller builds the packet,
-    /// so this lives here for the tests that pin the wire format.
-    #[cfg(test)]
     pub fn magic_packet(&self) -> Option<Vec<u8>> {
+        let separator = if self.mac.contains('-') { '-' } else { ':' };
         let mac: Vec<u8> = self
             .mac
-            .split(':')
+            .trim()
+            .split(separator)
             .map(|part| u8::from_str_radix(part, 16))
             .collect::<Result<_, _>>()
             .ok()?;
@@ -36,6 +35,47 @@ impl WakeInfo {
         }
         Some(packet)
     }
+}
+
+/// Broadcasts the target's magic packet on `broadcast`, and on the limited
+/// broadcast address as a fallback. Called when another online PC of the same
+/// account asks the relay to wake a sleeping sibling on its LAN.
+///
+/// Both the MAC and the IPv4 broadcast are validated first, so a malformed
+/// relay message cannot make the host send arbitrary UDP datagrams.
+pub fn send_magic_packet(mac: &str, broadcast: &str) -> bool {
+    use std::net::{Ipv4Addr, UdpSocket};
+
+    let info = WakeInfo {
+        mac: mac.trim().to_string(),
+        broadcast: broadcast.trim().to_string(),
+    };
+    let Some(packet) = info.magic_packet() else {
+        return false;
+    };
+    let Ok(directed) = info.broadcast.parse::<Ipv4Addr>() else {
+        return false;
+    };
+    if directed.is_unspecified() {
+        return false;
+    }
+    let Ok(socket) = UdpSocket::bind((Ipv4Addr::UNSPECIFIED, 0)) else {
+        return false;
+    };
+    let _ = socket.set_broadcast(true);
+    let mut targets = vec![Ipv4Addr::BROADCAST];
+    if directed != Ipv4Addr::BROADCAST {
+        targets.push(directed);
+    }
+    let mut sent = false;
+    for target in targets {
+        for port in [9u16, 7] {
+            if socket.send_to(&packet, (target, port)).is_ok() {
+                sent = true;
+            }
+        }
+    }
+    sent
 }
 
 /// Best-effort details of the adapter that is up and carries a routable IPv4
@@ -177,5 +217,20 @@ mod tests {
             broadcast: "255.255.255.255".into(),
         };
         assert!(info.magic_packet().is_none());
+    }
+
+    #[test]
+    fn bad_broadcast_is_rejected_before_any_socket_use() {
+        assert!(!send_magic_packet("AA:BB:CC:DD:EE:FF", "not-an-ip"));
+        assert!(!send_magic_packet("AA:BB:CC:DD:EE:FF", "0.0.0.0"));
+    }
+
+    #[test]
+    fn hyphenated_mac_is_accepted() {
+        let info = WakeInfo {
+            mac: "aa-bb-cc-dd-ee-ff".into(),
+            broadcast: "10.0.0.255".into(),
+        };
+        assert_eq!(info.magic_packet().unwrap().len(), 102);
     }
 }

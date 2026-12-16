@@ -10,22 +10,68 @@
 //! Downloads go through the `curl.exe` that ships with Windows 10 and later,
 //! so the host does not need an HTTP client of its own.
 
-use std::path::{Path, PathBuf};
+use std::sync::Mutex;
 use std::time::Duration;
 
+use planetdesk_core::github;
 use tracing::{info, warn};
 
-const API: &str = "https://api.github.com/repos/hopollo/planetdesk/releases/latest";
-const ASSET: &str = "PlanetDesk-Setup.exe";
+const USER_AGENT: &str = "PlanetDesk-host";
 const FIRST_CHECK: Duration = Duration::from_secs(120);
 const INTERVAL: Duration = Duration::from_secs(6 * 3600);
 
-/// A release worth installing.
-#[derive(Debug, PartialEq)]
-pub struct Release {
+pub const STATE_IDLE: &str = "idle";
+pub const STATE_CHECKING: &str = "checking";
+pub const STATE_DOWNLOADING: &str = "downloading";
+pub const STATE_READY: &str = "ready";
+pub const STATE_INSTALLING: &str = "installing";
+pub const STATE_ERROR: &str = "error";
+
+/// What the background checker is doing right now, for the controller window.
+#[derive(Debug, Clone, PartialEq, Eq)]
+pub struct Progress {
+    pub state: String,
     pub version: String,
-    pub url: String,
-    pub sha256: Vec<u8>,
+    pub percent: u8,
+    pub message: String,
+}
+
+impl Default for Progress {
+    fn default() -> Self {
+        Self {
+            state: STATE_IDLE.to_string(),
+            version: String::new(),
+            percent: 0,
+            message: String::new(),
+        }
+    }
+}
+
+static PROGRESS: Mutex<Option<Progress>> = Mutex::new(None);
+
+fn set_progress(state: &str, version: &str, percent: u8, message: &str) {
+    if let Ok(mut guard) = PROGRESS.lock() {
+        *guard = Some(Progress {
+            state: state.to_string(),
+            version: version.to_string(),
+            percent: percent.min(100),
+            message: message.to_string(),
+        });
+    }
+}
+
+/// Current update state, `idle` before the first check.
+pub fn snapshot() -> Progress {
+    PROGRESS
+        .lock()
+        .ok()
+        .and_then(|guard| guard.clone())
+        .unwrap_or_default()
+}
+
+/// Only automatic mode may install, and only once no controller is connected.
+fn should_apply(mode: &str, session_active: bool) -> bool {
+    mode == "auto" && !session_active
 }
 
 /// Starts the background checker. Does nothing on builds that were not
@@ -41,22 +87,85 @@ pub fn start() {
             std::thread::sleep(FIRST_CHECK);
             loop {
                 if let Err(e) = check_once() {
+                    let version = snapshot().version;
+                    set_progress(STATE_ERROR, &version, 0, &e);
                     warn!(error = %e, "GitHub update check failed");
                 }
-                std::thread::sleep(INTERVAL);
+                wait_for_next_check();
             }
         });
 }
 
+/// A controller connecting also triggers a check, so a
+/// PC that is only used remotely picks a release up on its next session
+/// instead of up to 6 h later. It still installs only after the controller
+/// leaves.
+const NUDGE_MIN_GAP: Duration = Duration::from_secs(10 * 60);
+static NUDGE: (std::sync::Mutex<bool>, std::sync::Condvar) =
+    (std::sync::Mutex::new(false), std::sync::Condvar::new());
+
+/// Asks the checker to look at GitHub now. Cheap and non-blocking.
+pub fn nudge() {
+    if let Ok(mut flag) = NUDGE.0.lock() {
+        *flag = true;
+        NUDGE.1.notify_one();
+    }
+}
+
+fn wait_for_next_check() {
+    let last = std::time::Instant::now();
+    let Ok(mut flag) = NUDGE.0.lock() else {
+        std::thread::sleep(INTERVAL);
+        return;
+    };
+    *flag = false;
+    loop {
+        let elapsed = last.elapsed();
+        if elapsed >= INTERVAL {
+            return;
+        }
+        if *flag && elapsed >= NUDGE_MIN_GAP {
+            info!("controller connected, checking GitHub for an update");
+            return;
+        }
+        // A nudge too soon after the last check waits for the gap to pass.
+        let wait = if *flag {
+            NUDGE_MIN_GAP - elapsed
+        } else {
+            INTERVAL - elapsed
+        };
+        flag = match NUDGE.1.wait_timeout(flag, wait) {
+            Ok((f, _)) => f,
+            Err(_) => return,
+        };
+    }
+}
+
 fn check_once() -> Result<(), String> {
-    let body = curl(&["-fsSL", "-H", "Accept: application/vnd.github+json", API])?;
-    let Some(release) = parse_release(&body, env!("CARGO_PKG_VERSION"))? else {
+    if crate::settings::update_mode() == "off" {
+        set_progress(STATE_IDLE, "", 0, "");
+        return Ok(());
+    }
+    set_progress(STATE_CHECKING, "", 0, "");
+    let Some(release) = github::latest(env!("CARGO_PKG_VERSION"), USER_AGENT)? else {
+        set_progress(STATE_IDLE, "", 0, "");
         return Ok(());
     };
+    if crate::settings::update_mode() == "off" {
+        set_progress(STATE_IDLE, "", 0, "");
+        return Ok(());
+    }
     info!(version = %release.version, "new release on GitHub, downloading");
     let dir = crate::update::ensure_update_dir().map_err(|e| format!("update dir: {e}"))?;
     let target = dir.join(format!("PlanetDesk-Setup-{}.exe", release.version));
-    download(&release.url, &target)?;
+    set_progress(STATE_DOWNLOADING, &release.version, 0, "");
+    github::download_with_progress(
+        &release.url,
+        &target,
+        USER_AGENT,
+        release.size,
+        |percent| set_progress(STATE_DOWNLOADING, &release.version, percent, ""),
+    )?;
     let path = crate::update::validate_apply(
         &target.display().to_string(),
         &release.version,
@@ -65,122 +174,63 @@ fn check_once() -> Result<(), String> {
     .inspect_err(|_| {
         let _ = std::fs::remove_file(&target);
     })?;
+    if crate::settings::update_mode() == "off" {
+        set_progress(STATE_IDLE, "", 0, "");
+        return Ok(());
+    }
+    set_progress(STATE_READY, &release.version, 100, "");
+    if !should_apply(&crate::settings::update_mode(), false) {
+        return Ok(());
+    }
     // Never cut a live session: wait until the controller disconnects.
     while crate::state::snapshot().peer.is_some() {
+        let mode = crate::settings::update_mode();
+        if mode == "off" {
+            set_progress(STATE_IDLE, "", 0, "");
+            return Ok(());
+        }
+        if !should_apply(&mode, true) {
+            return Ok(());
+        }
         std::thread::sleep(Duration::from_secs(30));
     }
+    let mode = crate::settings::update_mode();
+    if mode == "off" {
+        set_progress(STATE_IDLE, "", 0, "");
+        return Ok(());
+    }
+    if !should_apply(&mode, false) {
+        return Ok(());
+    }
     info!(version = %release.version, "installing update from GitHub");
+    set_progress(STATE_INSTALLING, &release.version, 100, "");
     crate::update::launch_installer(&path)
-}
-
-fn download(url: &str, target: &Path) -> Result<(), String> {
-    let out = target.display().to_string();
-    curl(&["-fsSL", "--retry", "3", "-o", &out, url]).map(|_| ())
-}
-
-fn curl(args: &[&str]) -> Result<String, String> {
-    let exe = curl_path();
-    let mut cmd = std::process::Command::new(&exe);
-    cmd.args(["--max-time", "600", "-A", "PlanetDesk-host"])
-        .args(args);
-    #[cfg(windows)]
-    {
-        use std::os::windows::process::CommandExt;
-        const CREATE_NO_WINDOW: u32 = 0x0800_0000;
-        cmd.creation_flags(CREATE_NO_WINDOW);
-    }
-    let output = cmd
-        .output()
-        .map_err(|e| format!("cannot run {}: {e}", exe.display()))?;
-    if !output.status.success() {
-        return Err(format!(
-            "curl failed ({}): {}",
-            output.status,
-            String::from_utf8_lossy(&output.stderr).trim()
-        ));
-    }
-    Ok(String::from_utf8_lossy(&output.stdout).into_owned())
-}
-
-fn curl_path() -> PathBuf {
-    let root = std::env::var("SystemRoot").unwrap_or_else(|_| "C:\\Windows".into());
-    Path::new(&root).join("System32").join("curl.exe")
-}
-
-/// Reads the GitHub "latest release" JSON. `Ok(None)` means nothing to do.
-pub fn parse_release(body: &str, current: &str) -> Result<Option<Release>, String> {
-    let json: serde_json::Value =
-        serde_json::from_str(body).map_err(|e| format!("bad release JSON: {e}"))?;
-    if json["draft"].as_bool() == Some(true) || json["prerelease"].as_bool() == Some(true) {
-        return Ok(None);
-    }
-    let tag = json["tag_name"].as_str().unwrap_or_default();
-    let version = tag.trim_start_matches('v').to_string();
-    if !planetdesk_core::version::is_newer(&version, current) {
-        return Ok(None);
-    }
-    let asset = json["assets"]
-        .as_array()
-        .and_then(|a| a.iter().find(|x| x["name"].as_str() == Some(ASSET)))
-        .ok_or_else(|| format!("release {tag} has no {ASSET}"))?;
-    let url = asset["browser_download_url"]
-        .as_str()
-        .filter(|u| u.starts_with("https://github.com/hopollo/planetdesk/releases/download/"))
-        .ok_or("unexpected download URL")?
-        .to_string();
-    let digest = asset["digest"]
-        .as_str()
-        .and_then(|d| d.strip_prefix("sha256:"))
-        .ok_or_else(|| format!("release {tag} publishes no SHA-256 digest"))?;
-    let sha256 = hex(digest).ok_or("malformed digest")?;
-    Ok(Some(Release {
-        version,
-        url,
-        sha256,
-    }))
-}
-
-fn hex(text: &str) -> Option<Vec<u8>> {
-    if text.len() != 64 {
-        return None;
-    }
-    (0..32)
-        .map(|i| u8::from_str_radix(text.get(i * 2..i * 2 + 2)?, 16).ok())
-        .collect()
 }
 
 #[cfg(test)]
 mod tests {
     use super::*;
 
-    fn body(tag: &str, digest: &str) -> String {
-        format!(
-            r#"{{"tag_name":"{tag}","draft":false,"prerelease":false,"assets":[{{"name":"PlanetDesk-Setup.exe","digest":"{digest}","browser_download_url":"https://github.com/hopollo/planetdesk/releases/download/{tag}/PlanetDesk-Setup.exe"}}]}}"#
-        )
-    }
-
-    const D: &str = "sha256:6859ac275403c06b35ca9b766e7474594aae78446ebf27d895bae6cd776d8b39";
-
     #[test]
-    fn newer_release_is_picked() {
-        let r = parse_release(&body("v0.2.0", D), "0.1.0").unwrap().unwrap();
-        assert_eq!(r.version, "0.2.0");
-        assert_eq!(r.sha256[0], 0x68);
-        assert_eq!(r.sha256.len(), 32);
+    fn auto_update_waits_for_an_active_controller() {
+        assert!(should_apply("auto", false));
+        assert!(!should_apply("auto", true));
     }
 
     #[test]
-    fn same_or_older_release_is_ignored() {
-        assert!(parse_release(&body("v0.1.0", D), "0.1.0")
-            .unwrap()
-            .is_none());
-        assert!(parse_release(&body("v0.0.9", D), "0.1.0")
-            .unwrap()
-            .is_none());
+    fn notify_and_off_never_apply() {
+        assert!(!should_apply("notify", false));
+        assert!(!should_apply("notify", true));
+        assert!(!should_apply("off", false));
+        assert!(!should_apply("off", true));
     }
 
     #[test]
-    fn missing_digest_is_refused() {
-        assert!(parse_release(&body("v0.2.0", ""), "0.1.0").is_err());
+    fn idle_progress_is_safe_by_default() {
+        let progress = Progress::default();
+        assert_eq!(progress.state, STATE_IDLE);
+        assert_eq!(progress.percent, 0);
+        assert!(progress.version.is_empty());
+        assert!(progress.message.is_empty());
     }
 }

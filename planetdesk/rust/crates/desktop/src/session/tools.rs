@@ -19,12 +19,12 @@ use crate::i18n::{tr, Key, Lang};
 use files::FilePanel;
 use terminal::TerminalPanel;
 
-const TEXT: Color32 = Color32::from_rgb(232, 236, 255);
-const MUTED: Color32 = Color32::from_rgb(138, 147, 178);
+const TEXT: Color32 = Color32::from_rgb(236, 244, 255);
+const MUTED: Color32 = Color32::from_rgb(140, 160, 200);
 const RED: Color32 = Color32::from_rgb(240, 130, 130);
 const GREEN: Color32 = Color32::from_rgb(88, 214, 141);
-const CARD: Color32 = Color32::from_rgb(20, 28, 48);
-const BORDER: Color32 = Color32::from_rgb(38, 50, 76);
+const CARD: Color32 = Color32::from_rgb(18, 30, 58);
+const BORDER: Color32 = Color32::from_rgb(36, 56, 100);
 
 const QUALITY: [(&str, u32); 4] = [
     ("Efficient", 2_500),
@@ -103,7 +103,7 @@ impl Tools {
                     .color(if selected { TEXT } else { MUTED });
                 let button = egui::Button::new(text)
                     .fill(if selected {
-                        Color32::from_rgb(34, 52, 88)
+                        Color32::from_rgb(28, 58, 128)
                     } else {
                         Color32::TRANSPARENT
                     })
@@ -282,10 +282,12 @@ impl Tools {
                     );
                 } else {
                     ui.horizontal_wrapped(|ui| {
-                        for display in &snapshot.displays {
+                        for (number, display) in
+                            ordered_displays(&snapshot.displays).into_iter().enumerate()
+                        {
                             let selected = display.index == snapshot.display_index;
                             let name = if display.name.is_empty() {
-                                format!("Monitor {}", display.index + 1)
+                                format!("Monitor {}", number + 1)
                             } else {
                                 display.name.clone()
                             };
@@ -715,4 +717,49 @@ fn stat_row(ui: &mut egui::Ui, label: &str, value: &str) {
             ui.label(RichText::new(value).size(12.0).color(TEXT));
         });
     });
+}
+
+/// Host displays with the main monitor first and virtual ones last, so
+/// "Monitor 1" is always the main screen, matching the phone app.
+fn ordered_displays(
+    displays: &[planetdesk_client::DisplayRow],
+) -> Vec<&planetdesk_client::DisplayRow> {
+    let mut list: Vec<_> = displays.iter().collect();
+    list.sort_by_key(|d| {
+        let rank = if d.virtual_display {
+            2
+        } else if d.primary {
+            0
+        } else {
+            1
+        };
+        (rank, d.index)
+    });
+    list
+}
+
+#[cfg(test)]
+mod order_tests {
+    use super::ordered_displays;
+    use planetdesk_client::DisplayRow;
+
+    fn row(index: u32, primary: bool, virtual_display: bool) -> DisplayRow {
+        DisplayRow {
+            index,
+            primary,
+            virtual_display,
+            ..Default::default()
+        }
+    }
+
+    #[test]
+    fn primary_first_virtual_last() {
+        let rows = [
+            row(0, false, true),
+            row(1, false, false),
+            row(2, true, false),
+        ];
+        let order: Vec<u32> = ordered_displays(&rows).iter().map(|d| d.index).collect();
+        assert_eq!(order, [2, 1, 0]);
+    }
 }

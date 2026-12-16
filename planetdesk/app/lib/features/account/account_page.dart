@@ -1,4 +1,5 @@
 import 'package:flutter/material.dart';
+import 'package:package_info_plus/package_info_plus.dart';
 
 import '../../core/account.dart';
 import '../../core/device_sync.dart';
@@ -156,6 +157,17 @@ class _AccountPageState extends State<AccountPage> {
                 'Sign in with the same account as your PC. Only phones on '
                 'that account can see and control it.',
                 style: TextStyle(fontSize: 12, color: Colors.white54),
+              ),
+              const SizedBox(height: 16),
+              FutureBuilder<PackageInfo>(
+                future: PackageInfo.fromPlatform(),
+                builder: (context, snap) => Text(
+                  snap.hasData
+                      ? 'PlanetDesk ${snap.data!.version} (${snap.data!.buildNumber})'
+                      : '',
+                  textAlign: TextAlign.center,
+                  style: const TextStyle(fontSize: 11, color: Colors.white38),
+                ),
               ),
             ],
           ),
