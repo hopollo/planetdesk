@@ -2149,6 +2149,44 @@ fn capture_name_for(display: &crate::capture::Display) -> Option<String> {
 }
 
 #[cfg(test)]
+mod stop_mirror_tests {
+    use super::mirror_stop;
+    use std::sync::atomic::{AtomicBool, Ordering};
+    use std::sync::Arc;
+    use std::time::{Duration, Instant};
+
+    fn wait_until(flag: &AtomicBool) -> bool {
+        let deadline = Instant::now() + Duration::from_secs(2);
+        while Instant::now() < deadline {
+            if flag.load(Ordering::Relaxed) {
+                return true;
+            }
+            std::thread::sleep(Duration::from_millis(10));
+        }
+        false
+    }
+
+    #[test]
+    fn a_session_stop_reaches_the_gpu_attempt() {
+        let (session, gpu) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        mirror_stop(session.clone(), gpu.clone());
+        session.store(true, Ordering::Relaxed);
+        assert!(wait_until(&gpu));
+    }
+
+    /// Regression: a failed zero-copy start (no hardware encoder) tripped the
+    /// session stop, so the CPU fallback started already cancelled.
+    #[test]
+    fn a_failed_gpu_attempt_does_not_stop_the_session() {
+        let (session, gpu) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        mirror_stop(session.clone(), gpu.clone());
+        gpu.store(true, Ordering::Relaxed);
+        std::thread::sleep(Duration::from_millis(200));
+        assert!(!session.load(Ordering::Relaxed));
+    }
+}
+
+#[cfg(test)]
 mod input_freshness_tests {
     use super::input_is_fresh;
     use std::collections::HashMap;
@@ -2276,20 +2314,32 @@ async fn start_video(
 ) -> Result<CaptureSession> {
     // Zero-copy first: DXGI duplication into the hardware encoder on the same
     // D3D11 device. This is the path that holds 144 fps and above.
+    // It runs on its own stop flag: a failed attempt trips that flag (to tear
+    // down its capture thread) and must not cancel the CPU fallback below.
     #[cfg(windows)]
-    match start_video_gpu(
-        display_index,
-        device_name.clone(),
-        fps,
-        bitrate_bps,
-        codec,
-        out_tx.clone(),
-        stop.clone(),
-    )
-    .await
     {
-        Ok(session) => return Ok(session),
-        Err(e) => warn!(error = %e, "zero-copy capture unavailable, falling back to CPU capture"),
+        let gpu_stop = Arc::new(AtomicBool::new(false));
+        mirror_stop(stop.clone(), gpu_stop.clone());
+        match start_video_gpu(
+            display_index,
+            device_name.clone(),
+            fps,
+            bitrate_bps,
+            codec,
+            out_tx.clone(),
+            gpu_stop.clone(),
+        )
+        .await
+        {
+            Ok(session) => return Ok(session),
+            Err(e) => {
+                gpu_stop.store(true, Ordering::Relaxed);
+                if stop.load(Ordering::Relaxed) {
+                    return Err(e);
+                }
+                warn!(error = %format!("{e:#}"), "zero-copy capture unavailable, falling back to CPU capture")
+            }
+        }
     }
     start_video_cpu(
         display_index,
@@ -2304,6 +2354,22 @@ async fn start_video(
 }
 
 const FIRST_FRAME_TIMEOUT: Duration = Duration::from_secs(12);
+
+/// Forwards a stop from `from` to `to` until `to` is stopped by itself.
+fn mirror_stop(from: Arc<AtomicBool>, to: Arc<AtomicBool>) {
+    let _ = std::thread::Builder::new()
+        .name("pd-stop-mirror".into())
+        .spawn(move || loop {
+            if to.load(Ordering::Relaxed) {
+                return;
+            }
+            if from.load(Ordering::Relaxed) {
+                to.store(true, Ordering::Relaxed);
+                return;
+            }
+            std::thread::sleep(Duration::from_millis(50));
+        });
+}
 
 fn wait_for_codec(
     init_rx: &std::sync::mpsc::Receiver<VideoCodec>,

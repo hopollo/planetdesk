@@ -127,13 +127,6 @@ impl VideoEncoder {
         fps: u32,
         codec: VideoCodec,
     ) -> Result<Self> {
-        let mut enc = Self {
-            inner: EncoderImpl::Software(H264Encoder::new(width, height, bitrate_bps, fps)?),
-            width,
-            height,
-            bitrate_bps,
-            fps,
-        };
         let mf = match crate::mf::MfEncoder::new_shared(
             device,
             width,
@@ -156,21 +149,23 @@ impl VideoEncoder {
             }
             Err(e) => Err(e),
         };
-        match mf {
-            Ok(mf) => {
-                tracing::info!(
-                    mft = mf.name(),
-                    hardware = mf.is_hardware(),
-                    codec = mf.codec().as_str(),
-                    "Media Foundation encoder bound to the capture device"
-                );
-                enc.inner = EncoderImpl::Mf(mf);
-            }
-            Err(e) => {
-                tracing::warn!(error = %e, "shared-device encoder unavailable, using OpenH264")
-            }
-        }
-        Ok(enc)
+        // No software fallback here: OpenH264 cannot read GPU textures, so a
+        // "shared" encoder without Media Foundation would fail every frame
+        // (black screen). Erroring lets the caller switch to CPU capture.
+        let mf = mf.map_err(|e| e.context("shared-device encoder unavailable"))?;
+        tracing::info!(
+            mft = mf.name(),
+            hardware = mf.is_hardware(),
+            codec = mf.codec().as_str(),
+            "Media Foundation encoder bound to the capture device"
+        );
+        Ok(Self {
+            inner: EncoderImpl::Mf(mf),
+            width,
+            height,
+            bitrate_bps,
+            fps,
+        })
     }
 
     pub fn describe(&self) -> String {
