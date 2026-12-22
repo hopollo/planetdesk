@@ -537,7 +537,15 @@ async fn run_viewer(
         }
     }
     drop(out_tx);
-    let _ = writer.await;
+    // Bounded for the same reason as the controller's writer: a dead link.
+    let mut writer = writer;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+        conn.close(0, b"session over").await;
+    }
     Ok(())
 }
 
@@ -1895,7 +1903,16 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
     ctrl_forward.stop().await;
     drop(media_tx);
     drop(out_tx);
-    let _ = writer.await;
+    // The writer waits for the link to take data, so a dead link could hold it,
+    // and the auto-lock below, forever. Give it a moment, then cut the link.
+    let mut writer = writer;
+    if tokio::time::timeout(Duration::from_secs(2), &mut writer)
+        .await
+        .is_err()
+    {
+        writer.abort();
+        conn.close(0, b"session over").await;
+    }
 
     // Record the session and apply the auto-lock switch. A session replaced by
     // a newer controller is not a disconnect, so it does neither.
@@ -2469,6 +2486,117 @@ impl StageStats {
     }
 }
 
+/// Fits the encoder bitrate to the link. Skipping frames alone keeps a slow link
+/// alive but at a few big frames per second, each seconds old on arrival.
+struct RateControl {
+    target_bps: u32,
+    current_bps: u32,
+    window_start: Instant,
+    sent: u32,
+    skipped: u32,
+    clean_windows: u32,
+}
+
+impl RateControl {
+    const FLOOR_BPS: u32 = 500_000;
+    const WINDOW: Duration = Duration::from_millis(1000);
+
+    fn new(target_bps: u32, now: Instant) -> Self {
+        Self {
+            target_bps,
+            current_bps: target_bps,
+            window_start: now,
+            sent: 0,
+            skipped: 0,
+            clean_windows: 0,
+        }
+    }
+
+    /// Counts one frame and returns a new bitrate when the encoder should change.
+    fn frame(&mut self, skipped: bool, now: Instant) -> Option<u32> {
+        if skipped {
+            self.skipped += 1;
+        } else {
+            self.sent += 1;
+        }
+        if now.duration_since(self.window_start) < Self::WINDOW {
+            return None;
+        }
+        let (sent, skipped) = (self.sent, self.skipped);
+        self.window_start = now;
+        self.sent = 0;
+        self.skipped = 0;
+        let floor = Self::FLOOR_BPS.min(self.target_bps);
+        let next = if skipped * 10 > sent + skipped {
+            self.clean_windows = 0;
+            // The share that got through says how far off the bitrate is.
+            let share = (sent as f64 / (sent + skipped) as f64).clamp(0.4, 0.8);
+            ((self.current_bps as f64 * share) as u32).max(floor)
+        } else if skipped == 0 {
+            self.clean_windows += 1;
+            // Climb slowly: overshooting refills the queue with old picture.
+            if self.clean_windows < 5 {
+                return None;
+            }
+            self.clean_windows = 0;
+            (self.current_bps / 100 * 115).min(self.target_bps)
+        } else {
+            self.clean_windows = 0;
+            return None;
+        };
+        if next == self.current_bps {
+            return None;
+        }
+        self.current_bps = next;
+        Some(next)
+    }
+}
+
+#[cfg(test)]
+mod rate_control_tests {
+    use super::*;
+
+    /// Feeds `secs` one-second windows of 60 frames, `skip` of them skipped.
+    fn run(rc: &mut RateControl, now: &mut Instant, secs: u32, skip: u32) {
+        for _ in 0..secs {
+            for i in 0..60 {
+                *now += Duration::from_micros(16_800);
+                rc.frame(i < skip, *now);
+            }
+        }
+    }
+
+    #[test]
+    fn a_congested_link_lowers_the_bitrate_to_the_floor_only() {
+        let mut now = Instant::now();
+        let mut rc = RateControl::new(8_100_000, now);
+        run(&mut rc, &mut now, 4, 50);
+        assert!(rc.current_bps < 1_000_000, "{}", rc.current_bps);
+        run(&mut rc, &mut now, 20, 50);
+        assert_eq!(rc.current_bps, RateControl::FLOOR_BPS);
+    }
+
+    #[test]
+    fn a_good_link_keeps_and_recovers_the_target() {
+        let mut now = Instant::now();
+        let mut rc = RateControl::new(8_100_000, now);
+        run(&mut rc, &mut now, 30, 0);
+        assert_eq!(rc.current_bps, 8_100_000);
+        run(&mut rc, &mut now, 2, 50);
+        assert!(rc.current_bps < 4_000_000);
+        run(&mut rc, &mut now, 120, 0);
+        assert_eq!(rc.current_bps, 8_100_000);
+    }
+
+    #[test]
+    fn a_target_below_the_floor_is_never_raised() {
+        let mut now = Instant::now();
+        let mut rc = RateControl::new(300_000, now);
+        run(&mut rc, &mut now, 5, 50);
+        assert_eq!(rc.current_bps, 300_000);
+    }
+}
+
 /// A built hardware encoder kept between sessions, with the device it is bound
 /// to. On an AMD laptop building the vendor MFT took 5.3 s and its first
 /// encodes ~700 ms each, so the first picture landed ~8 s after connect.
@@ -2726,6 +2854,7 @@ async fn start_video_gpu(
             let mut worst_lag_us = 0u64;
             let mut frames = 0u64;
             let mut skipped = 0u64;
+            let mut rate = RateControl::new(bitrate_bps, Instant::now());
             let mut capture_to_encode = StageStats::new("capture_to_encode_in");
             let mut encode_to_out = StageStats::new("encode_in_to_out");
             let mut out_to_send = StageStats::new("encoded_out_to_send");
@@ -2790,7 +2919,12 @@ async fn start_video_gpu(
                 // every frame would wait its turn, so latency snowballs by
                 // seconds. Skip encoding instead: an un-encoded frame breaks
                 // no reference chain, and the next one shows the live screen.
-                if sent_first && !refresh && out_tx.max_capacity() - out_tx.capacity() > 3 {
+                let skip = sent_first && !refresh && queued(&out_tx) > 3;
+                if let Some(bps) = rate.frame(skip, Instant::now()) {
+                    let applied = enc.set_bitrate(bps);
+                    info!(kbps = bps / 1000, applied, "bitrate fitted to the link");
+                }
+                if skip {
                     skipped += 1;
                     continue;
                 }
@@ -2946,6 +3080,8 @@ async fn start_video_cpu(
             crate::state::encoder_ready(enc.describe(), w, h);
             let mut frame = Some(first);
             let mut worst_lag_us = 0u64;
+            let mut sent_first = false;
+            let mut rate = RateControl::new(bitrate_bps, Instant::now());
             'encode: loop {
                 if stop_enc.load(Ordering::Relaxed) {
                     break;
@@ -2953,7 +3089,7 @@ async fn start_video_cpu(
                 if refresh_enc.swap(false, Ordering::Relaxed) {
                     enc.request_keyframe();
                 }
-                let f = match frame.take() {
+                let mut f = match frame.take() {
                     Some(f) => f,
                     None => match cap_rx.recv_timeout(Duration::from_millis(500)) {
                         Ok(f) => f,
@@ -2961,6 +3097,27 @@ async fn start_video_cpu(
                         Err(RecvTimeoutError::Disconnected) => break,
                     },
                 };
+                // While the link is behind, wait with the newest picture instead
+                // of encoding every one into the queue.
+                while sent_first && queued(&out_tx) > 3 {
+                    if stop_enc.load(Ordering::Relaxed) || out_tx.is_closed() {
+                        break 'encode;
+                    }
+                    match cap_rx.recv_timeout(Duration::from_millis(5)) {
+                        Ok(newer) => {
+                            f = newer;
+                            if let Some(bps) = rate.frame(true, Instant::now()) {
+                                enc.set_bitrate(bps);
+                            }
+                        }
+                        Err(RecvTimeoutError::Timeout) => {}
+                        Err(RecvTimeoutError::Disconnected) => break 'encode,
+                    }
+                }
+                if let Some(bps) = rate.frame(false, Instant::now()) {
+                    enc.set_bitrate(bps);
+                }
+                sent_first = true;
                 match enc.encode_bgra(&f.bgra) {
                     Ok(chunks) => {
                         // How stale the picture already was when it reached the

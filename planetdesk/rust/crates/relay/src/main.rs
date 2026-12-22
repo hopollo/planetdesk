@@ -112,8 +112,24 @@ type Verifier = Arc<dyn Fn(&str) -> Result<String, String> + Send + Sync>;
 #[derive(Clone)]
 struct PeerSender(mpsc::Sender<ServerMsg>);
 
+/// The fixed part of a refusal. Details after the colon may quote client input,
+/// so they go back to the client but never into the log.
+fn refusal_reason(message: &str) -> &str {
+    message.split(':').next().unwrap_or_default()
+}
+
+#[cfg(test)]
+#[test]
+fn refusal_reason_drops_client_input() {
+    assert_eq!(refusal_reason("bad message: invalid type: string secret"), "bad message");
+    assert_eq!(refusal_reason("device is not online"), "device is not online");
+}
+
 impl PeerSender {
     fn send(&self, msg: ServerMsg) -> bool {
+        if let ServerMsg::Error { message } = &msg {
+            warn!(reason = refusal_reason(message), "refused a client request");
+        }
         self.0.try_send(msg).is_ok()
     }
 }

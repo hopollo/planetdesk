@@ -281,6 +281,9 @@ where
 }
 
 async fn send_json(out: &mpsc::Sender<Message>, msg: &ServerMsg) -> Result<(), ()> {
+    if let ServerMsg::Error { message } = msg {
+        warn!(reason = crate::refusal_reason(message), "refused a browser request");
+    }
     let text = serde_json::to_string(msg).map_err(|_| ())?;
     out.send(Message::Text(text)).await.map_err(|_| ())
 }

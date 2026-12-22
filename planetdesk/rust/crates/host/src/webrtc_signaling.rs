@@ -60,6 +60,10 @@ pub(crate) async fn answer_offer_sink(
             states: state_tx,
         }))
         .with_udp_addrs(vec!["0.0.0.0:0".to_string()])
+        // Unbounded by default: `send` then never waits, so a slow link piles up
+        // seconds of old picture and the encoder never learns to skip or slow
+        // down. Same limit as the QUIC send window.
+        .with_data_channel_send_buffer_limit(128 * 1024)
         .build()
         .await
         .context("build webrtc peer connection")?;
