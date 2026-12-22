@@ -11,8 +11,8 @@
 
 #[cfg(windows)]
 pub use imp::{
-    create_device, create_device_for_output, find_output_by_device_name, output_device_name,
-    start_display_duplication, Duplicator, TextureFrame,
+    adapter_devices, create_device, create_device_for_output, find_output_by_device_name,
+    output_device_name, start_display_duplication, Duplicator, TextureFrame,
 };
 
 #[cfg(windows)]
@@ -38,8 +38,9 @@ mod imp {
     use windows::Win32::Graphics::Dxgi::Common::{DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_SAMPLE_DESC};
     use windows::Win32::Graphics::Dxgi::{
         CreateDXGIFactory1, IDXGIAdapter, IDXGIAdapter1, IDXGIDevice, IDXGIFactory1, IDXGIOutput,
-        IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ERROR_ACCESS_LOST,
-        DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO, DXGI_OUTDUPL_POINTER_SHAPE_INFO,
+        IDXGIOutput1, IDXGIOutputDuplication, IDXGIResource, DXGI_ADAPTER_FLAG_SOFTWARE,
+        DXGI_ERROR_ACCESS_LOST, DXGI_ERROR_WAIT_TIMEOUT, DXGI_OUTDUPL_FRAME_INFO,
+        DXGI_OUTDUPL_POINTER_SHAPE_INFO,
     };
 
     /// Format the duplication output and our pool textures use.
@@ -207,6 +208,28 @@ mod imp {
             }
         }
         Ok((device, context.ok_or_else(|| anyhow!("no context"))?))
+    }
+
+    /// One D3D11 device per GPU, in Windows' order (the default one first).
+    pub fn adapter_devices() -> Vec<ID3D11Device> {
+        let Ok(factory) = (unsafe { CreateDXGIFactory1::<IDXGIFactory1>() }) else {
+            return Vec::new();
+        };
+        (0..)
+            .map_while(|i| unsafe { factory.EnumAdapters1(i) }.ok().map(|a| (i, a)))
+            .filter(|(_, a)| {
+                unsafe { a.GetDesc1() }
+                    .is_ok_and(|d| d.Flags & DXGI_ADAPTER_FLAG_SOFTWARE.0 as u32 == 0)
+            })
+            .filter_map(|(adapter_index, _)| {
+                create_device_for_output(OutputTarget {
+                    adapter_index,
+                    output_index: 0,
+                })
+                .ok()
+            })
+            .map(|(device, _)| device)
+            .collect()
     }
 
     /// One captured frame, owned by the receiver until it drops it.

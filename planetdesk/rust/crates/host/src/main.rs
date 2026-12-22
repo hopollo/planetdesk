@@ -44,6 +44,8 @@ mod mic;
 mod multi;
 mod net;
 mod privacy;
+#[cfg(windows)]
+mod readback;
 mod rendezvous;
 mod schedule;
 mod server;

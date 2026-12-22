@@ -44,6 +44,21 @@ pub struct VideoEncoder {
     height: u32,
     bitrate_bps: u32,
     fps: u32,
+    /// Set when no encoder reads the capture GPU's textures: each one is copied
+    /// to system memory first.
+    #[cfg(windows)]
+    readback: Option<crate::readback::Readback>,
+}
+
+/// Software encoding cannot keep up above 1080p, so larger screens are shrunk
+/// by a whole factor first.
+const SOFTWARE_MAX_PIXELS: u32 = 1920 * 1200;
+
+/// Smallest whole divisor that brings the picture within `SOFTWARE_MAX_PIXELS`.
+fn software_scale(width: u32, height: u32) -> u32 {
+    (1..)
+        .find(|f| (width / f) * (height / f) <= SOFTWARE_MAX_PIXELS)
+        .unwrap_or(1)
 }
 
 enum EncoderImpl {
@@ -71,6 +86,8 @@ impl VideoEncoder {
             height,
             bitrate_bps,
             fps,
+            #[cfg(windows)]
+            readback: None,
         };
         // PD_ENCODER=sw skips the hardware probe entirely.
         let prefer_sw = std::env::var("PD_ENCODER")
@@ -149,10 +166,13 @@ impl VideoEncoder {
             }
             Err(e) => Err(e),
         };
-        // No software fallback here: OpenH264 cannot read GPU textures, so a
-        // "shared" encoder without Media Foundation would fail every frame
-        // (black screen). Erroring lets the caller switch to CPU capture.
-        let mf = mf.map_err(|e| e.context("shared-device encoder unavailable"))?;
+        let mf = match mf {
+            Ok(mf) => mf,
+            Err(e) => {
+                tracing::warn!(error = %e, "no encoder reads the capture GPU, copying frames to memory");
+                return Self::new_readback(device, width, height, bitrate_bps, fps, codec);
+            }
+        };
         tracing::info!(
             mft = mf.name(),
             hardware = mf.is_hardware(),
@@ -165,7 +185,40 @@ impl VideoEncoder {
             height,
             bitrate_bps,
             fps,
+            readback: None,
         })
+    }
+
+    /// Encoder for textures of `device` that no encoder can read directly.
+    #[cfg(windows)]
+    fn new_readback(
+        device: &windows::Win32::Graphics::Direct3D11::ID3D11Device,
+        width: u32,
+        height: u32,
+        bitrate_bps: u32,
+        fps: u32,
+        codec: VideoCodec,
+    ) -> Result<Self> {
+        let (even_w, even_h) = (width & !1, height & !1);
+        let mut enc = Self::new_with_codec(even_w, even_h, bitrate_bps, fps, codec)?;
+        let mut scale = 1;
+        if matches!(enc.inner, EncoderImpl::Software(_)) {
+            scale = software_scale(width, height);
+            if scale > 1 {
+                let (w, h) = ((width / scale) & !1, (height / scale) & !1);
+                enc.inner = EncoderImpl::Software(H264Encoder::new(w, h, bitrate_bps, fps)?);
+                (enc.width, enc.height) = (w, h);
+            }
+        }
+        enc.readback = Some(crate::readback::Readback::new(
+            device, width, height, scale,
+        )?);
+        Ok(enc)
+    }
+
+    /// Size of the encoded picture, smaller than the screen when it was shrunk.
+    pub fn size(&self) -> (u32, u32) {
+        (self.width, self.height)
     }
 
     pub fn describe(&self) -> String {
@@ -221,6 +274,13 @@ impl VideoEncoder {
         &mut self,
         texture: &windows::Win32::Graphics::Direct3D11::ID3D11Texture2D,
     ) -> Result<Vec<EncodedFrame>> {
+        if let Some(mut readback) = self.readback.take() {
+            let result = readback
+                .read(texture)
+                .and_then(|bgra| self.encode_bgra(bgra));
+            self.readback = Some(readback);
+            return result;
+        }
         match &mut self.inner {
             EncoderImpl::Mf(e) => e.encode_texture(texture),
             EncoderImpl::Software(_) => Err(anyhow!("software encoder cannot read textures")),
@@ -373,4 +433,42 @@ pub(crate) fn contains_idr(data: &[u8]) -> bool {
 
 pub fn available_encoders() -> Vec<&'static str> {
     vec!["h264", "hevc", "h264-software"]
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn software_scale_shrinks_only_large_screens() {
+        assert_eq!(software_scale(1920, 1080), 1);
+        assert_eq!(software_scale(1920, 1200), 1);
+        assert_eq!(software_scale(2560, 1440), 2);
+        assert_eq!(software_scale(3840, 2160), 2);
+        assert_eq!(software_scale(7680, 4320), 4);
+    }
+
+    /// The black screen: a GPU no encoder accepts must still give a picture.
+    /// Uses the WARP software GPU, which no vendor encoder reads.
+    #[cfg(windows)]
+    #[test]
+    fn textures_no_encoder_reads_still_encode() {
+        let device = crate::readback::tests::warp_device();
+        let texture = crate::readback::tests::texture(&device, 2560, 1440, [10, 200, 30, 255]);
+        let mut enc = VideoEncoder::new_shared_with_codec(
+            &device,
+            2560,
+            1440,
+            4_000_000,
+            30,
+            VideoCodec::H264,
+        )
+        .expect("an encoder for any GPU");
+        assert!(enc.readback.is_some(), "WARP must take the readback path");
+        let bytes: usize = (0..10)
+            .flat_map(|_| enc.encode_texture(&texture).expect("encode"))
+            .map(|f| f.data.len())
+            .sum();
+        assert!(bytes > 0, "no picture from {}", enc.describe());
+    }
 }

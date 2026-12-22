@@ -284,8 +284,9 @@ fn plan_retry(
     };
     let window_done = match lost_since {
         // Never streamed: the first failure is real (wrong PC, offline,
-        // refused), report it.
-        None => true,
+        // refused), report it. The exception is a link that opened and then
+        // went silent: the PC was reachable, so it gets one more attempt.
+        None => attempt > 0 || error != "link lost",
         Some(since) => now.saturating_duration_since(since) > RECONNECT_WINDOW,
     };
     let give_up = window_done || !is_retryable(error) || replaced || updating;
@@ -1600,6 +1601,9 @@ mod error_text_tests {
         let plan = plan_retry(false, None, 0, now, "timed out", false, false);
         assert!(plan.give_up);
         assert_eq!(plan.lost_since, None);
+        // An opened link that went silent is retried once, then reported.
+        assert!(!plan_retry(false, None, 0, now, "link lost", false, false).give_up);
+        assert!(plan_retry(false, None, 1, now, "link lost", false, false).give_up);
         assert_eq!(retry_delay(0), std::time::Duration::from_millis(500));
         assert_eq!(retry_delay(1), std::time::Duration::from_millis(1_000));
         assert_eq!(retry_delay(2), std::time::Duration::from_millis(2_000));

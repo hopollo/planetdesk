@@ -150,6 +150,11 @@ pub fn server_endpoint(addr: SocketAddr, identity: &Identity) -> Result<Endpoint
     let mut transport = quinn::TransportConfig::default();
     transport.max_idle_timeout(Some(std::time::Duration::from_secs(20).try_into()?));
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+    // The default buffers megabytes of unsent video, which on weak Wi-Fi is
+    // many seconds of old picture. A small window pushes back on the encoder,
+    // which then skips frames and sends the live screen instead. 128 KiB still
+    // carries 100 Mbps at a 10 ms round trip.
+    transport.send_window(128 * 1024);
     cfg.transport_config(Arc::new(transport));
 
     Ok(Endpoint::server(cfg, addr)?)
@@ -175,6 +180,10 @@ pub fn client_endpoint(cert_hash: &str) -> Result<Endpoint> {
     let mut cfg = ClientConfig::new(Arc::new(quic));
     let mut transport = quinn::TransportConfig::default();
     transport.keep_alive_interval(Some(std::time::Duration::from_secs(5)));
+    // Some Android Wi-Fi drivers refuse batched UDP sends with EIO. The refused
+    // batch is the one carrying Hello, so the session stalled until the link was
+    // declared lost. A controller sends little data and gains nothing from it.
+    transport.enable_segmentation_offload(false);
     cfg.transport_config(Arc::new(transport));
 
     let mut endpoint = Endpoint::client("0.0.0.0:0".parse()?)?;

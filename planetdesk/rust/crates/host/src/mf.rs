@@ -18,10 +18,9 @@ use std::sync::OnceLock;
 use windows::core::{Interface, GUID};
 use windows::Win32::Foundation::VARIANT_BOOL;
 use windows::Win32::Graphics::Direct3D11::{
-    D3D11CreateDevice, ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D,
-    D3D11_BIND_SHADER_RESOURCE, D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE,
-    D3D11_CREATE_DEVICE_BGRA_SUPPORT, D3D11_CREATE_DEVICE_VIDEO_SUPPORT, D3D11_MAP_WRITE,
-    D3D11_SDK_VERSION, D3D11_TEXTURE2D_DESC, D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
+    ID3D11Device, ID3D11DeviceContext, ID3D11Texture2D, D3D11_BIND_SHADER_RESOURCE,
+    D3D11_CPU_ACCESS_READ, D3D11_CPU_ACCESS_WRITE, D3D11_MAP_WRITE, D3D11_TEXTURE2D_DESC,
+    D3D11_USAGE_DEFAULT, D3D11_USAGE_STAGING,
 };
 use windows::Win32::Graphics::Dxgi::Common::{
     DXGI_FORMAT_B8G8R8A8_UNORM, DXGI_FORMAT_NV12, DXGI_SAMPLE_DESC,
@@ -80,39 +79,11 @@ impl D3dInput {
         width: u32,
         height: u32,
         bgra: bool,
-        shared: Option<&ID3D11Device>,
+        device: &ID3D11Device,
     ) -> Result<Self> {
         // A shared device lets capture and encode share textures with no copy.
-        let (device, context) = match shared {
-            Some(device) => {
-                let context: ID3D11DeviceContext = unsafe { device.GetImmediateContext() }?;
-                (device.clone(), context)
-            }
-            None => {
-                let mut device: Option<ID3D11Device> = None;
-                let mut context: Option<ID3D11DeviceContext> = None;
-                unsafe {
-                    D3D11CreateDevice(
-                        None::<&windows::Win32::Graphics::Dxgi::IDXGIAdapter>,
-                        windows::Win32::Graphics::Direct3D::D3D_DRIVER_TYPE_HARDWARE,
-                        windows::Win32::Foundation::HMODULE::default(),
-                        D3D11_CREATE_DEVICE_VIDEO_SUPPORT | D3D11_CREATE_DEVICE_BGRA_SUPPORT,
-                        Some(&[
-                            windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_1,
-                            windows::Win32::Graphics::Direct3D::D3D_FEATURE_LEVEL_11_0,
-                        ]),
-                        D3D11_SDK_VERSION,
-                        Some(&mut device),
-                        None,
-                        Some(&mut context),
-                    )?;
-                }
-                (
-                    device.ok_or_else(|| anyhow!("no D3D11 device"))?,
-                    context.ok_or_else(|| anyhow!("no D3D11 context"))?,
-                )
-            }
-        };
+        let context: ID3D11DeviceContext = unsafe { device.GetImmediateContext() }?;
+        let device = device.clone();
 
         let mut token = 0u32;
         let mut manager: Option<IMFDXGIDeviceManager> = None;
@@ -355,12 +326,11 @@ impl MfEncoder {
         let force_sw = std::env::var("PD_FORCE_SW_MFT")
             .map(|v| v == "1")
             .unwrap_or(false);
-        let mut last_err = None;
         if force_sw {
             if codec != VideoCodec::H264 {
                 tracing::warn!(codec = codec.as_str(), "software MFT only encodes H.264");
             }
-            return Self::build(
+            return Self::build_any(
                 width,
                 height,
                 bitrate_bps,
@@ -371,6 +341,17 @@ impl MfEncoder {
                 shared.as_ref(),
             );
         }
+        // An encoder only accepts the GPU it belongs to. With a shared device
+        // that GPU is fixed; otherwise every adapter is worth a try, and system
+        // memory (no device) comes last.
+        let devices: Vec<Option<ID3D11Device>> = match &shared {
+            Some(device) => vec![Some(device.clone())],
+            None => crate::capture_dxgi::adapter_devices()
+                .into_iter()
+                .map(Some)
+                .chain([None])
+                .collect(),
+        };
         // BGRA in means the transform does the colour conversion itself; NV12
         // is the fallback for MFTs that only accept YUV from system memory.
         // AMD's HEVC MFT faults on NV12 surfaces from the D3D allocator, so it
@@ -380,24 +361,32 @@ impl MfEncoder {
         } else {
             &[false, true]
         };
-        for &nv12 in order {
-            match Self::build(
-                width,
-                height,
-                bitrate_bps,
-                fps,
-                codec,
-                nv12,
-                true,
-                shared.as_ref(),
-            ) {
-                Ok(enc) => return Ok(enc),
-                Err(e) => last_err = Some(e),
+        let mut last_err = None;
+        for device in &devices {
+            for &nv12 in order {
+                match Self::build_any(
+                    width,
+                    height,
+                    bitrate_bps,
+                    fps,
+                    codec,
+                    nv12,
+                    true,
+                    device.as_ref(),
+                ) {
+                    Ok(enc) => return Ok(enc),
+                    Err(e) => last_err = Some(e),
+                }
             }
+        }
+        // The software MFT cannot read textures, so it is no use to a caller
+        // that shares a device.
+        if shared.is_some() {
+            return Err(last_err.unwrap_or_else(|| anyhow!("no encoder for the capture GPU")));
         }
         // Software MFT as the last resort. It only speaks H.264, so a HEVC
         // request degrades to H.264 rather than failing the session.
-        Self::build(
+        Self::build_any(
             width,
             height,
             bitrate_bps,
@@ -405,9 +394,53 @@ impl MfEncoder {
             VideoCodec::H264,
             true,
             false,
-            shared.as_ref(),
+            None,
         )
         .map_err(|e| last_err.unwrap_or(e))
+    }
+
+    /// Tries every matching MFT in turn. A PC with two GPUs lists both vendors'
+    /// encoders and the first is often the one that does not drive the screen.
+    #[allow(clippy::too_many_arguments)]
+    fn build_any(
+        width: u32,
+        height: u32,
+        bitrate_bps: u32,
+        fps: u32,
+        codec: VideoCodec,
+        input_nv12: bool,
+        want_hardware: bool,
+        device: Option<&ID3D11Device>,
+    ) -> Result<Self> {
+        let input = if input_nv12 {
+            MFVideoFormat_NV12
+        } else {
+            MFVideoFormat_ARGB32
+        };
+        let output = match codec {
+            VideoCodec::H264 => MFVideoFormat_H264,
+            VideoCodec::Hevc => MFVideoFormat_HEVC,
+        };
+        let mut last_err = anyhow!("no usable encoder MFT");
+        for (activate, name, hardware) in pick_mfts(input, output, want_hardware)? {
+            match Self::build(
+                width,
+                height,
+                bitrate_bps,
+                fps,
+                codec,
+                input_nv12,
+                (activate, name.clone(), hardware),
+                device,
+            ) {
+                Ok(enc) => return Ok(enc),
+                Err(e) => {
+                    tracing::info!(mft = %name, input_nv12, gpu = device.is_some(), error = %e, "encoder rejected, trying the next one");
+                    last_err = e;
+                }
+            }
+        }
+        Err(last_err)
     }
 
     pub fn name(&self) -> &str {
@@ -422,6 +455,7 @@ impl MfEncoder {
         self.codec
     }
 
+    #[allow(clippy::too_many_arguments)]
     fn build(
         width: u32,
         height: u32,
@@ -429,8 +463,8 @@ impl MfEncoder {
         fps: u32,
         codec: VideoCodec,
         input_nv12: bool,
-        want_hardware: bool,
-        shared_device: Option<&ID3D11Device>,
+        (activate, name, hardware): (IMFActivate, String, bool),
+        device: Option<&ID3D11Device>,
     ) -> Result<Self> {
         let input_subtype = if input_nv12 {
             MFVideoFormat_NV12
@@ -441,7 +475,6 @@ impl MfEncoder {
             VideoCodec::H264 => MFVideoFormat_H264,
             VideoCodec::Hevc => MFVideoFormat_HEVC,
         };
-        let (activate, name, hardware) = pick_mft(input_subtype, output_subtype, want_hardware)?;
         let transform: IMFTransform = unsafe { activate.ActivateObject()? };
 
         // Async MFTs refuse SetInputType/SetOutputType until unlocked.
@@ -459,21 +492,18 @@ impl MfEncoder {
         let d3d_aware = unsafe { attrs.GetUINT32(&MF_SA_D3D11_AWARE as *const _) }
             .map(|v| v != 0)
             .unwrap_or(false);
-        let d3d = if d3d_aware {
-            match D3dInput::new(&transform, width, height, !input_nv12, shared_device) {
-                Ok(input) => Some(input),
-                Err(e) => {
-                    tracing::warn!(error = %e, "D3D11 input unavailable, using system memory");
-                    None
-                }
-            }
-        } else {
-            None
-        };
-        let input_subtype = if input_nv12 {
-            MFVideoFormat_NV12
-        } else {
-            MFVideoFormat_ARGB32
+        // A caller that names a device needs textures on it, so refusing that
+        // device is a failure here, not a reason to fall back to system memory.
+        let d3d = match device {
+            Some(_) if !d3d_aware => bail!("encoder does not read D3D11 textures"),
+            Some(device) => Some(D3dInput::new(
+                &transform,
+                width,
+                height,
+                !input_nv12,
+                device,
+            )?),
+            None => None,
         };
 
         if let Ok(codec_api) = transform.cast::<ICodecAPI>() {
@@ -800,7 +830,9 @@ impl MfEncoder {
     }
 
     fn build_sample(&mut self, bgra: &[u8]) -> Result<IMFSample> {
-        let payload: &[u8] = if self.input_nv12 {
+        // The texture path converts to NV12 itself while uploading. Converting
+        // here too made it read NV12 as BGRA, past the end of the buffer.
+        let payload: &[u8] = if self.input_nv12 && self.d3d.is_none() {
             self.nv12 = bgra_to_nv12(bgra, self.width, self.height);
             &self.nv12
         } else {
@@ -982,8 +1014,13 @@ fn sample_bytes(sample: &IMFSample) -> Result<Option<Vec<u8>>> {
     }
 }
 
-/// Enumerates encoder MFTs and returns the best one plus a display name.
-fn pick_mft(input: GUID, output: GUID, want_hardware: bool) -> Result<(IMFActivate, String, bool)> {
+/// Enumerates matching encoder MFTs, best first, with a display name and
+/// whether each is a hardware one.
+fn pick_mfts(
+    input: GUID,
+    output: GUID,
+    want_hardware: bool,
+) -> Result<Vec<(IMFActivate, String, bool)>> {
     let mut flags = MFT_ENUM_FLAG_SORTANDFILTER;
     if want_hardware {
         flags |= MFT_ENUM_FLAG_HARDWARE;
@@ -1020,10 +1057,10 @@ fn pick_mft(input: GUID, output: GUID, want_hardware: bool) -> Result<(IMFActiva
     let want_name = std::env::var("PD_MFT_NAME")
         .ok()
         .map(|v| v.to_ascii_lowercase());
-    let mut seen = 0usize;
-    let mut best: Option<(IMFActivate, String)> = None;
+    let mut found = Vec::new();
     for i in 0..count as usize {
-        let Some(activate) = (unsafe { (*activates.add(i)).clone() }) else {
+        // Taking the value releases our reference along with the array.
+        let Some(activate) = (unsafe { (*activates.add(i)).take() }) else {
             continue;
         };
         let name = mft_name(&activate).unwrap_or_else(|| format!("mft#{i}"));
@@ -1033,25 +1070,21 @@ fn pick_mft(input: GUID, output: GUID, want_hardware: bool) -> Result<(IMFActiva
             if !name.to_ascii_lowercase().contains(filter) {
                 continue;
             }
-            best = Some((activate, name));
-            break;
         }
-        if seen < want_index {
-            seen += 1;
-            continue;
-        }
-        if !want_hardware || hardware {
-            best = Some((activate, name));
-            break;
-        }
-        best.get_or_insert((activate, name));
+        found.push((activate, name, hardware));
     }
     unsafe {
         windows::Win32::System::Com::CoTaskMemFree(Some(activates as *const _));
     }
-    let (activate, name) = best.ok_or_else(|| anyhow!("no usable encoder MFT"))?;
-    let hardware = mft_is_hardware(&activate);
-    Ok((activate, name, hardware))
+    let mut found: Vec<_> = found.into_iter().skip(want_index).collect();
+    if want_hardware {
+        // Stable sort: hardware first, Windows' own ranking within each group.
+        found.sort_by_key(|(_, _, hardware)| !*hardware);
+    }
+    if found.is_empty() {
+        bail!("no usable encoder MFT");
+    }
+    Ok(found)
 }
 
 fn mft_name(activate: &IMFActivate) -> Option<String> {

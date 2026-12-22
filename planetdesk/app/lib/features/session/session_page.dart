@@ -4094,10 +4094,14 @@ class _VideoSurface extends StatelessWidget {
           picture = RawImage(image: image, fit: BoxFit.fill);
         } else if (timedOut) {
           return _Placeholder(
-            title: 'Could not reach the PC',
-            detail:
-                'Check that the PC is on, PlanetDesk is running and '
-                'both devices are online.',
+            title: s.stats.value['connected'] == true
+                ? 'Connected, but no picture'
+                : 'Could not reach the PC',
+            detail: s.stats.value['connected'] == true
+                ? 'The PC answered but sent no video. Update PlanetDesk on '
+                      'the PC, then try again.'
+                : 'Check that the PC is on, PlanetDesk is running and '
+                      'both devices are online.',
             spinner: false,
             onRetry: onRetry,
           );

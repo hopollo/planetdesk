@@ -541,11 +541,7 @@ async fn run_viewer(
     Ok(())
 }
 
-async fn handle(
-    io: SessionIo,
-    cfg: SessionConfig,
-    controller_gen: &mut Option<u64>,
-) -> Result<()> {
+async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u64>) -> Result<()> {
     let SessionIo {
         mut send,
         mut recv,
@@ -635,8 +631,7 @@ async fn handle(
     // the existing session as a view-only viewer.
     let kick = Arc::new(tokio::sync::Notify::new());
     let (ctrl_tx, mut ctrl_rx) = mpsc::unbounded_channel::<bytes::BytesMut>();
-    let (viewer_tx, viewer_rx) =
-        mpsc::unbounded_channel::<crate::multi::ViewerEvent>();
+    let (viewer_tx, viewer_rx) = mpsc::unbounded_channel::<crate::multi::ViewerEvent>();
     let session_id = hello.session_id.trim().to_string();
     let multi_enabled = crate::settings::multi_viewer_enabled();
     let admission = crate::multi::hub().admit(
@@ -691,6 +686,12 @@ async fn handle(
         let out = out_media;
         while let Some(frame) = media_rx.recv().await {
             crate::multi::hub().broadcast_media(frame.clone());
+            // Hold media here while the link is behind, so `media_tx` fills and
+            // the encoder's skip check sees it. Passing frames straight on hid
+            // 32 of them in `out_tx`: many seconds of old picture on weak Wi-Fi.
+            while !out.is_closed() && queued(&out) >= 2 {
+                tokio::time::sleep(Duration::from_millis(2)).await;
+            }
             if out.send(frame).await.is_err() {
                 break;
             }
@@ -883,6 +884,15 @@ async fn handle(
             _ = kick.notified() => {
                 info!("replaced by a newer controller");
                 replaced = true;
+                // Free the screen first. The old link is often dead (that is why
+                // the controller reconnected), and Windows refuses the new
+                // session's duplication while this one still holds it.
+                if let Some(p) = pending_capture.take() {
+                    p.stop.store(true, Ordering::Relaxed);
+                }
+                if let Some(c) = capture.take() {
+                    c.stop.store(true, Ordering::Relaxed);
+                }
                 // Say why before closing: WebRTC carries no close reason, and
                 // the old controller should show "taken over", not a failure.
                 let notice = reply(
@@ -893,7 +903,9 @@ async fn handle(
                     }),
                 );
                 if let Ok(bytes) = encode_envelope(&notice) {
-                    let _ = out_tx.send(bytes).await;
+                    // Bounded: on a dead link the queue is full and never drains.
+                    let _ = tokio::time::timeout(Duration::from_millis(300), out_tx.send(bytes))
+                        .await;
                 }
                 tokio::time::sleep(std::time::Duration::from_millis(300)).await;
                 conn.close(409, b"replaced").await;
@@ -1916,6 +1928,11 @@ impl Drop for AudioStream {
     }
 }
 
+/// Messages waiting in a bounded channel.
+fn queued<T>(tx: &mpsc::Sender<T>) -> usize {
+    tx.max_capacity() - tx.capacity()
+}
+
 /// Starts loopback capture and forwards KIND_AUDIO frames.
 ///
 /// Payload layout: `[u32 rate][u16 channels][u16 flags][payload...]`. With
@@ -1946,8 +1963,12 @@ fn start_audio(out_tx: mpsc::Sender<bytes::BytesMut>, use_opus: bool) -> Result<
 
             let send = |rate: u32, channels: u16, flags: u16, payload: &[u8]| {
                 let frame = planetdesk_core::frame::encode_audio(rate, channels, flags, payload);
-                // Session is gone or congested; audio is disposable.
-                let _ = out.try_send(frame);
+                // Session is gone or congested; audio is disposable. It shares
+                // the queue with video, so it stays under the depth at which
+                // the encoder skips frames, or sound would starve the picture.
+                if queued(&out) < 3 {
+                    let _ = out.try_send(frame);
+                }
             };
 
             while let Ok(pcm) = pcm_rx.recv() {
@@ -2168,7 +2189,10 @@ mod stop_mirror_tests {
 
     #[test]
     fn a_session_stop_reaches_the_gpu_attempt() {
-        let (session, gpu) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (session, gpu) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
         mirror_stop(session.clone(), gpu.clone());
         session.store(true, Ordering::Relaxed);
         assert!(wait_until(&gpu));
@@ -2178,7 +2202,10 @@ mod stop_mirror_tests {
     /// session stop, so the CPU fallback started already cancelled.
     #[test]
     fn a_failed_gpu_attempt_does_not_stop_the_session() {
-        let (session, gpu) = (Arc::new(AtomicBool::new(false)), Arc::new(AtomicBool::new(false)));
+        let (session, gpu) = (
+            Arc::new(AtomicBool::new(false)),
+            Arc::new(AtomicBool::new(false)),
+        );
         mirror_stop(session.clone(), gpu.clone());
         gpu.store(true, Ordering::Relaxed);
         std::thread::sleep(Duration::from_millis(200));
@@ -2371,11 +2398,11 @@ fn mirror_stop(from: Arc<AtomicBool>, to: Arc<AtomicBool>) {
         });
 }
 
-fn wait_for_codec(
-    init_rx: &std::sync::mpsc::Receiver<VideoCodec>,
+fn wait_for_codec<T>(
+    init_rx: &std::sync::mpsc::Receiver<T>,
     stop: &AtomicBool,
     timeout: Duration,
-) -> Result<VideoCodec> {
+) -> Result<T> {
     let deadline = Instant::now() + timeout;
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -2655,7 +2682,7 @@ async fn start_video_gpu(
 
     let stop_enc = stop.clone();
     let refresh_enc = refresh.clone();
-    let (init_tx, init_rx) = sync_channel::<VideoCodec>(1);
+    let (init_tx, init_rx) = sync_channel::<(VideoCodec, (u32, u32))>(1);
     std::thread::Builder::new()
         .name("pd-encode-gpu".into())
         .spawn(move || {
@@ -2681,7 +2708,7 @@ async fn start_video_gpu(
                     }
                 },
             };
-            let _ = init_tx.send(enc.codec());
+            let _ = init_tx.send((enc.codec(), enc.size()));
             // The new capture must open with an IDR: a controller switching
             // monitors keeps the codec string, so the first frame of the new
             // stream is its only cue that it has to rebuild its decoder.
@@ -2819,7 +2846,8 @@ async fn start_video_gpu(
         })?;
 
     let stop_wait = stop.clone();
-    let codec = tokio::task::spawn_blocking(move || {
+    // The stream can be smaller than the screen when encoding in software.
+    let (codec, (width, height)) = tokio::task::spawn_blocking(move || {
         wait_for_codec(&init_rx, &stop_wait, Duration::from_secs(10))
     })
     .await??;
