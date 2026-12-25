@@ -1,5 +1,6 @@
 //! PlanetDesk shared runtime: wire framing, video packetization, session config.
 
+pub mod congestion;
 pub mod discovery;
 pub mod frame;
 pub mod github;

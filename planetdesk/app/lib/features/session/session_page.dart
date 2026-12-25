@@ -19,12 +19,14 @@ import '../../core/mic_source.dart';
 import '../../core/host_files.dart';
 import '../../core/models.dart';
 import '../../core/native_client.dart';
+import '../../core/quality_store.dart';
 import '../../core/orientation.dart';
 import '../../core/scancodes.dart';
 import '../../core/strings.dart';
 import '../../core/theme.dart';
 import '../files/files_sheet.dart';
 import '../terminal/terminal_page.dart';
+import 'link_meter.dart';
 import 'remote_view_transform.dart';
 import 'two_finger_trackpad.dart';
 import 'virtual_controls_layer.dart';
@@ -68,15 +70,54 @@ class SessionPage extends StatefulWidget {
 enum InputMode { touch, cursor, relative }
 
 class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
-  QualityPreset _preset = QualityPreset.performance;
+  /// Quality picked during this session. Null until the user picks one.
+  LanQuality? _chosenQuality;
+
+  /// Quality remembered from earlier sessions on the user's own network.
+  LanQuality? _savedQuality;
+
+  /// Bitrate last sent to the PC.
+  int? _sentKbps;
+
+  bool get _onLan => _session?.stats.value['transport'] == 'lan';
+
+  /// The remembered choice counts on the same network only: over the internet
+  /// a high one would cost mobile data and lag.
+  LanQuality get _quality =>
+      _chosenQuality ??
+      (_onLan
+          ? _savedQuality ?? const LanQuality(QualityPreset.quality, null)
+          : const LanQuality(QualityPreset.performance, null));
+
+  QualityPreset get _preset => _quality.preset;
+  set _preset(QualityPreset value) =>
+      _chosenQuality = LanQuality(value, _quality.customKbps);
   int _fps = 60;
+
+  /// The user picked a frame rate, so the session no longer picks one.
+  bool _fpsChosen = false;
+
+  /// Last automatic rate looked at, so a refused one is not checked again on
+  /// every stats update.
+  (int, int, int)? _fpsChecked;
+
+  /// Last screen refresh rate seen, to log only changes.
+  double _screenHz = -1;
   String _codec = 'h264';
   String _appliedCodec = 'h264';
 
   /// Free-form bitrate override. Null means "follow the selected preset".
-  int? _customBitrateKbps;
+  int? get _customBitrateKbps => _quality.customKbps;
+  set _customBitrateKbps(int? value) =>
+      _chosenQuality = LanQuality(_quality.preset, value);
 
-  int get _bitrateKbps => _customBitrateKbps ?? _preset.bitrateKbps;
+  int get _bitrateKbps =>
+      _customBitrateKbps ??
+      presetBitrateKbps(
+        _preset,
+        _fps,
+        lan: _onLan,
+      );
 
   String get _qualityLabel =>
       _customBitrateKbps == null ? _preset.label : bitrateLabel(_bitrateKbps);
@@ -168,6 +209,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   /// remote pointer. `_strokes` is the local echo, normalized 0..1.
   bool _annotating = false;
   final List<List<Offset>> _strokes = <List<Offset>>[];
+
   /// Bumped when [_strokes] changes so only the canvas repaints, instead of
   /// rebuilding the whole session on every stroke point.
   final ValueNotifier<int> _strokeRev = ValueNotifier(0);
@@ -266,9 +308,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   /// Picture shift that keeps the expanded on-screen mouse on screen.
   Offset _mouseNudge = Offset.zero;
   RemoteViewTransform get _shownView =>
-      _mouseNudge == Offset.zero
-      ? _baseView
-      : _baseView.withNudge(_mouseNudge);
+      _mouseNudge == Offset.zero ? _baseView : _baseView.withNudge(_mouseNudge);
 
   /// [_view], or while typing on a phone/tablet, the keyboard view: the
   /// picture keeps the full width (readable text) and is scrolled so the row
@@ -311,11 +351,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
         scale: scale,
         pan: rowPan,
       ).bottomPinned(box, image);
-      final rowY = pinned.toLocal(
-        Offset(0.5, _typingFocusY),
-        box,
-        image,
-      ).dy;
+      final rowY = pinned.toLocal(Offset(0.5, _typingFocusY), box, image).dy;
       if (rowY >= 2 && rowY <= box.height - 2) next = pinned;
     }
     return next;
@@ -384,6 +420,11 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   void initState() {
     super.initState();
     _loadSensitivity();
+    QualityStore.load().then((saved) {
+      if (mounted && saved != null && _savedQuality == null) {
+        setState(() => _savedQuality = saved);
+      }
+    });
     // The feed runs landscape and full screen;
     // both landscape sides are allowed so the phone can be flipped.
     SystemChrome.setPreferredOrientations(const [
@@ -392,9 +433,9 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     ]).then((_) {
       // Ignore the rotation lock so both landscape sides work.
       if (defaultTargetPlatform == TargetPlatform.android && !_desktop) {
-        const MethodChannel('planetdesk/orientation')
-            .invokeMethod('sensorLandscape')
-            .catchError((_) => null);
+        const MethodChannel(
+          'planetdesk/orientation',
+        ).invokeMethod('sensorLandscape').catchError((_) => null);
       }
     });
     SystemChrome.setEnabledSystemUIMode(SystemUiMode.immersiveSticky);
@@ -477,6 +518,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     _connectTimedOut = false;
     _connectTimer?.cancel();
     _armConnectTimer(session, _connectTimeout);
+    unawaited(session.matchDisplay(_fps));
     unawaited(
       session
           .connect(
@@ -486,6 +528,12 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
             assistDeviceId: widget.assistDeviceId,
             assistCode: widget.assistCode,
           )
+          .then((_) {
+            // A new native session starts from its own defaults.
+            if (!mounted || !identical(_session, session)) return;
+            _appliedCodec = 'h264';
+            _applyQuality();
+          })
           .catchError((Object error) {
             debugPrint('native session connect failed: $error');
             if (!mounted) return;
@@ -539,8 +587,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
         final started = session.startRecording(path);
         session.refreshStats();
         if (!started) {
-          final error =
-              session.stats.value['recording_error'] as String? ?? '';
+          final error = session.stats.value['recording_error'] as String? ?? '';
           messenger?.showSnackBar(
             SnackBar(
               content: Text(
@@ -621,13 +668,17 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     final session = _session;
     if (session == null) {
       messenger?.showSnackBar(
-        const SnackBar(content: Text('Connect to the PC before dropping files')),
+        const SnackBar(
+          content: Text('Connect to the PC before dropping files'),
+        ),
       );
       return;
     }
     if (_dropBusy) {
       messenger?.showSnackBar(
-        const SnackBar(content: Text('Still sending the previous dropped files')),
+        const SnackBar(
+          content: Text('Still sending the previous dropped files'),
+        ),
       );
       return;
     }
@@ -644,9 +695,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
       messenger?.showSnackBar(
         SnackBar(
           content: Text(
-            skipped > 0
-                ? 'Folders cannot be dropped yet'
-                : 'No files to send',
+            skipped > 0 ? 'Folders cannot be dropped yet' : 'No files to send',
           ),
         ),
       );
@@ -820,6 +869,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     final next = (failure, signIn);
     if (_videoFailure.value != next) _videoFailure.value = next;
     _maybeEnableVirtualDisplay(stats);
+    unawaited(_autoQuality(stats));
     // One-way mouse: the app drives the PC pointer, never the reverse.
     _handleClipboardText(stats);
     _handleClipboardImage(stats);
@@ -827,7 +877,66 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     _maybeRenewSession(stats);
   }
 
+  bool _autoBusy = false;
+
+  /// Settles the frame rate first, then the bitrate, so the PC's encoder
+  /// restarts once and not twice. A quality picked by hand is left alone.
+  Future<void> _autoQuality(Map<String, dynamic> stats) async {
+    if (_autoBusy) return;
+    _autoBusy = true;
+    try {
+      await _autoFps(stats);
+    } finally {
+      _autoBusy = false;
+    }
+    final transport = stats['transport'] as String? ?? '';
+    if (!mounted || stats['connected'] != true || transport.isEmpty) return;
+    if (_chosenQuality == null && _bitrateKbps != _sentKbps) _applyQuality();
+  }
+
   DateTime? _lastRenew;
+
+  /// Streams at 90 or 120 fps when the phone's screen really runs that fast
+  /// (battery saver and the system's own setting can hold it at 60), its
+  /// decoder keeps up and the PC is on the same network. Over the internet it
+  /// stays at 60: more frames there cost mobile data and sharpness. It never
+  /// follows the screen down, since some phones change rate all the time and
+  /// every change restarts the PC's encoder.
+  Future<void> _autoFps(Map<String, dynamic> stats) async {
+    final session = _session;
+    if (_fpsChosen || session == null || !mounted) return;
+    final transport = stats['transport'] as String? ?? '';
+    final width = (stats['width'] as num?)?.toInt() ?? 0;
+    final height = (stats['height'] as num?)?.toInt() ?? 0;
+    if (stats['connected'] != true || transport.isEmpty || width == 0) return;
+    final lan = transport == 'lan';
+    final hz = lan ? await session.screenRate() : 0.0;
+    if (!mounted || _fpsChosen || !identical(_session, session)) return;
+    if (lan && hz != _screenHz) {
+      _screenHz = hz;
+      debugPrint(
+        'PD screen at $hz Hz (Flutter says '
+        '${View.of(context).display.refreshRate}), stream at $_fps fps',
+      );
+    }
+    final target = autoFrameRate(hz);
+    if (target == _fps || (lan && target < _fps)) return;
+    final check = (width, height, target);
+    if (target > 60) {
+      if (_fpsChecked == check) return;
+      _fpsChecked = check;
+      if (!await session.canDecode(width, height, target)) {
+        debugPrint('PD decoder refuses ${width}x$height at $target fps');
+        return;
+      }
+      if (!mounted || _fpsChosen || !identical(_session, session)) return;
+    } else {
+      _fpsChecked = null;
+    }
+    debugPrint('PD automatic frame rate: $target');
+    setState(() => _fps = target);
+    _applyQuality();
+  }
 
   /// The sign-in token is short-lived. When a long session reconnects with a
   /// stale one, start a fresh session (it fetches a new token) instead of
@@ -1510,7 +1619,14 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
 
   /// Applies the current fps/quality pair on the host.
   void _applyQuality() {
+    unawaited(_session?.matchDisplay(_fps));
+    _sentKbps = _bitrateKbps;
     _session?.setQuality(fps: _fps, bitrateKbps: _bitrateKbps);
+    final chosen = _chosenQuality;
+    if (chosen != null && _onLan && chosen != _savedQuality) {
+      _savedQuality = chosen;
+      unawaited(QualityStore.save(chosen));
+    }
     if (_codec != _appliedCodec) {
       _session?.setCodec(_codec);
       _appliedCodec = _codec;
@@ -2085,6 +2201,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                         icon: const Icon(Icons.keyboard_arrow_down),
                         onPressed: () {
                           final i = kFrameRates.indexOf(_fps);
+                          _fpsChosen = true;
                           setSheetState(() {
                             _fps =
                                 kFrameRates[(i - 1).clamp(
@@ -2101,6 +2218,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                         icon: const Icon(Icons.keyboard_arrow_up),
                         onPressed: () {
                           final i = kFrameRates.indexOf(_fps);
+                          _fpsChosen = true;
                           setSheetState(() {
                             _fps =
                                 kFrameRates[(i + 1).clamp(
@@ -2160,7 +2278,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                   title: const Text('Custom bitrate'),
                   subtitle: Text(
                     _customBitrateKbps == null
-                        ? 'Follows image quality · ${bitrateLabel(_preset.bitrateKbps)}'
+                        ? 'Follows image quality · ${bitrateLabel(_bitrateKbps)}'
                         : 'Overrides image quality',
                   ),
                   trailing: _customBitrateKbps == null
@@ -2543,14 +2661,39 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
               if (!_keyboardOpen)
                 SafeArea(
                   left: false,
-                  child: Padding(padding: const EdgeInsets.all(8), child: rail),
+                  child: Padding(
+                    padding: const EdgeInsets.all(8),
+                    child: Column(
+                      children: [
+                        if (_session != null) LinkMeter(stats: _session!.stats),
+                        Expanded(child: rail),
+                      ],
+                    ),
+                  ),
                 ),
             ],
           )
         : Column(
             children: [
               // Room for the status bar and the stats chip above the picture.
-              SafeArea(bottom: false, child: const SizedBox(height: 56)),
+              SafeArea(
+                bottom: false,
+                child: SizedBox(
+                  height: 56,
+                  child: Align(
+                    alignment: Alignment.centerRight,
+                    child: Padding(
+                      padding: const EdgeInsets.only(right: 12),
+                      child: _session == null
+                          ? null
+                          : LinkMeter(
+                              stats: _session!.stats,
+                              axis: Axis.horizontal,
+                            ),
+                    ),
+                  ),
+                ),
+              ),
               Expanded(child: _liftForTyping(video)),
               SafeArea(
                 top: false,
@@ -2616,9 +2759,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
               child: Center(
                 child: Column(
                   mainAxisSize: MainAxisSize.min,
-                  children: [
-                    if (!_view.isIdentity) _zoomChip(),
-                  ],
+                  children: [if (!_view.isIdentity) _zoomChip()],
                 ),
               ),
             ),
@@ -2665,6 +2806,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
             child: ValueListenableBuilder<Map<String, dynamic>>(
               valueListenable: _session!.stats,
               builder: (context, stats, _) => _Panel(
+                link: _session!.stats,
                 quality: _qualityLabel,
                 inputMode: _inputMode,
                 onClose: () => setState(() => _panelOpen = false),
@@ -2714,8 +2856,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
 
         if (_desktop && !_desktopFullscreen)
           Positioned(top: 0, left: 0, right: 0, child: _desktopBar(context)),
-        if (_session != null)
-          Positioned.fill(child: _controlOverlays(context)),
+        if (_session != null) Positioned.fill(child: _controlOverlays(context)),
       ],
     );
   }
@@ -2990,11 +3131,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
           child: Row(
             mainAxisSize: MainAxisSize.min,
             children: [
-              Icon(
-                icon,
-                size: 15,
-                color: active ? foreground : Colors.white70,
-              ),
+              Icon(icon, size: 15, color: active ? foreground : Colors.white70),
               if (label.isNotEmpty) ...[
                 const SizedBox(width: 6),
                 Text(
@@ -3088,9 +3225,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                   top: barTop,
                   left: 12,
                   right: 12,
-                  child: Center(
-                    child: _controlPrompt(s, requestId, requester),
-                  ),
+                  child: Center(child: _controlPrompt(s, requestId, requester)),
                 ),
               if (message.isNotEmpty)
                 Positioned(
@@ -3124,10 +3259,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
             const SizedBox(width: 6),
             Text(
               s.viewOnly,
-              style: const TextStyle(
-                fontSize: 12,
-                fontWeight: FontWeight.w600,
-              ),
+              style: const TextStyle(fontSize: 12, fontWeight: FontWeight.w600),
             ),
             const SizedBox(width: 8),
             if (pending)
@@ -3135,10 +3267,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                 padding: const EdgeInsets.symmetric(horizontal: 6),
                 child: Text(
                   s.controlRequested,
-                  style: const TextStyle(
-                    fontSize: 12,
-                    color: Colors.white70,
-                  ),
+                  style: const TextStyle(fontSize: 12, color: Colors.white70),
                 ),
               )
             else
@@ -3150,7 +3279,10 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                   tapTargetSize: MaterialTapTargetSize.shrinkWrap,
                 ),
                 onPressed: _requestControl,
-                child: Text(s.requestControl, style: const TextStyle(fontSize: 12)),
+                child: Text(
+                  s.requestControl,
+                  style: const TextStyle(fontSize: 12),
+                ),
               ),
           ],
         ),
@@ -3327,6 +3459,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                   label: s.fps(_fps),
                   onMinus: () {
                     final i = kFrameRates.indexOf(_fps);
+                    _fpsChosen = true;
                     setState(() {
                       _fps =
                           kFrameRates[(i - 1).clamp(0, kFrameRates.length - 1)];
@@ -3335,6 +3468,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                   },
                   onPlus: () {
                     final i = kFrameRates.indexOf(_fps);
+                    _fpsChosen = true;
                     setState(() {
                       _fps =
                           kFrameRates[(i + 1).clamp(0, kFrameRates.length - 1)];
@@ -3726,10 +3860,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                 },
               ),
               SwitchListTile(
-                secondary: const Icon(
-                  Icons.block,
-                  color: Colors.white70,
-                ),
+                secondary: const Icon(Icons.block, color: Colors.white70),
                 title: const Text('Block local input'),
                 subtitle: Text(
                   _privacyScreen
@@ -4404,9 +4535,7 @@ String _displaySubtitle(Map<String, dynamic> display) {
 /// Host displays with the main monitor first, so "Monitor 1" is always the
 /// main screen (Windows enumeration order is not).
 List<Map<String, dynamic>> _orderedDisplays(Map<String, dynamic> stats) {
-  final list = [
-    ...?(stats['displays'] as List?)?.cast<Map<String, dynamic>>(),
-  ];
+  final list = [...?(stats['displays'] as List?)?.cast<Map<String, dynamic>>()];
   int rank(Map<String, dynamic> d) =>
       d['virtual'] == true ? 2 : (d['primary'] == true ? 0 : 1);
   list.sort((a, b) {
@@ -4450,6 +4579,7 @@ class _Panel extends StatelessWidget {
     required this.privacyScreen,
     required this.onPrivacyScreen,
     required this.onShortcuts,
+    required this.link,
     required this.powerTimer,
     required this.onPowerTimer,
     required this.onClipboard,
@@ -4480,6 +4610,7 @@ class _Panel extends StatelessWidget {
   final bool privacyScreen;
   final ValueChanged<bool> onPrivacyScreen;
   final VoidCallback onShortcuts;
+  final ValueListenable<Map<String, dynamic>> link;
   final String powerTimer;
   final VoidCallback onPowerTimer;
   final VoidCallback onClipboard;
@@ -4517,7 +4648,8 @@ class _Panel extends StatelessWidget {
                   style: TextStyle(fontWeight: FontWeight.w600),
                 ),
                 const Spacer(),
-                const SizedBox(width: 48),
+                // The open panel covers the rail, so it shows the meter too.
+                LinkMeter(stats: link),
               ],
             ),
             const SizedBox(height: 8),

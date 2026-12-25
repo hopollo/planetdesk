@@ -12,6 +12,8 @@ serde.workspace = true
 serde_json.workspace = true
 bytes.workspace = true
 quinn.workspace = true
+# Only names a type of quinn's congestion trait that quinn does not export.
+quinn-proto = { version = "0.11", default-features = false }
 rustls.workspace = true
 rcgen.workspace = true
 tokio.workspace = true

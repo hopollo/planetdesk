@@ -39,6 +39,7 @@ mod gamepad;
 mod github_update;
 mod i18n;
 mod inject;
+mod link_window;
 mod mf;
 mod mic;
 mod multi;

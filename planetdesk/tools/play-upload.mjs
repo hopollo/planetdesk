@@ -1,6 +1,7 @@
 // Upload an AAB to a Google Play testing track. No dependencies (Node 18+).
 // Usage: node tools/play-upload.mjs <file.aab> [track=alpha] [--notes "text"]
 //        node tools/play-upload.mjs --list-tracks
+//        node tools/play-upload.mjs --fix-notes [track=alpha] --notes "text"  (no new build)
 // Key: %USERPROFILE%\.ssh\play-uploader.json (or PLAY_KEY env var).
 import { readFileSync } from 'node:fs';
 import { createSign } from 'node:crypto';
@@ -44,6 +45,17 @@ try {
   if (args[0] === '--list-tracks') {
     const { tracks } = await call('GET', `${E}/tracks`);
     for (const t of tracks) console.log(t.track, JSON.stringify(t.releases?.map(r => [r.name, r.status, r.versionCodes])));
+  } else if (args[0] === '--fix-notes') {
+    const ni = args.indexOf('--notes');
+    const text = ni >= 0 ? args[ni + 1] : null;
+    if (!text) throw new Error('--fix-notes needs --notes "text"');
+    const track = args[1] !== '--notes' ? args[1] : 'alpha';
+    const now = await call('GET', `${E}/tracks/${track}`);
+    if (now.releases?.length !== 1) throw new Error(`expected one release on "${track}"`);
+    now.releases[0].releaseNotes = [{ language: 'en-US', text }];
+    const saved = await call('PUT', `${E}/tracks/${track}`, JSON.stringify({ track, releases: now.releases }));
+    await call('POST', `${E}:commit`);
+    console.log(`committed notes on "${track}"`, JSON.stringify(saved.releases));
   } else {
     const [file, track = 'alpha'] = args.filter((a, i) => !a.startsWith('--') && args[i - 1] !== '--notes');
     const ni = args.indexOf('--notes');

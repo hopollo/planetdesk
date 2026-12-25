@@ -569,8 +569,13 @@ impl Client {
                     loop {
                         // stats.frames is reset per attempt so the loop can
                         // tell whether this attempt actually streamed video.
-                        crate::lock_shared(&shared).stats.transport.clear();
-                        crate::lock_shared(&shared).stats.frames = 0;
+                        {
+                            let mut s = crate::lock_shared(&shared);
+                            s.stats.transport.clear();
+                            s.stats.frames = 0;
+                            s.stats.rtt_us = 0;
+                            s.stats.last_pong = None;
+                        }
                         let creds = with_fresh_token(remote.clone());
                         let result = rt.block_on(async {
                             let attempt = connect::run(

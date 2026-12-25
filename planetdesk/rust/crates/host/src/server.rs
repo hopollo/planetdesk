@@ -34,6 +34,9 @@ pub enum SessionRecv {
     WebRtc {
         channel: Arc<dyn DataChannel>,
         pending: bytes::BytesMut,
+        /// Fires when the link failed. The channel itself never says so when
+        /// the controller vanishes, it just stays silent.
+        gone: mpsc::Receiver<()>,
     },
 }
 
@@ -48,10 +51,18 @@ impl SessionRecv {
                 .read(buf)
                 .await
                 .map_err(|e| anyhow!("webtransport read: {e}")),
-            Self::WebRtc { channel, pending } => {
+            Self::WebRtc {
+                channel,
+                pending,
+                gone,
+            } => {
                 if pending.is_empty() {
                     loop {
-                        match channel.poll().await {
+                        let event = tokio::select! {
+                            Some(()) = gone.recv() => return Err(anyhow!("webrtc link lost")),
+                            event = channel.poll() => event,
+                        };
+                        match event {
                             Some(DataChannelEvent::OnMessage(message)) => {
                                 *pending = message.data;
                                 break;
@@ -160,6 +171,7 @@ impl SessionIo {
     pub async fn quic(conn: quinn::Connection) -> Result<Self> {
         let peer = conn.remote_address().to_string();
         let (send, recv) = conn.accept_bi().await?;
+        crate::link_window::spawn(conn.clone());
         Ok(Self {
             peer,
             send: SessionSend::Quic(send),
@@ -186,6 +198,7 @@ impl SessionIo {
         channel: Arc<dyn DataChannel>,
         pc: Arc<dyn PeerConnection>,
         input: Option<Arc<dyn DataChannel>>,
+        gone: mpsc::Receiver<()>,
     ) -> Self {
         Self {
             peer,
@@ -195,6 +208,7 @@ impl SessionIo {
             recv: SessionRecv::WebRtc {
                 channel,
                 pending: bytes::BytesMut::new(),
+                gone,
             },
             conn: SessionConnection::WebRtc(pc),
             input,
@@ -216,6 +230,12 @@ pub fn spawn_session(io: SessionIo, cfg: SessionConfig) {
         return;
     }
     info!(%peer, "controller connected");
+    // Dropping a peer connection does not stop its driver, so a session that
+    // ends without closing it leaves sockets and timers running forever.
+    let rtc = match &io.conn {
+        SessionConnection::WebRtc(pc) => Some(pc.clone()),
+        _ => None,
+    };
     tokio::spawn(async move {
         let mut controller_gen = None;
         match handle(io, cfg, &mut controller_gen).await {
@@ -230,6 +250,11 @@ pub fn spawn_session(io: SessionIo, cfg: SessionConfig) {
                     crate::state::peer_gone(generation, "closed");
                 }
             }
+        }
+        if let Some(pc) = rtc {
+            // Let the last queued messages leave first.
+            tokio::time::sleep(Duration::from_millis(300)).await;
+            let _ = pc.close().await;
         }
     });
 }
@@ -697,7 +722,7 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
             // Hold media here while the link is behind, so `media_tx` fills and
             // the encoder's skip check sees it. Passing frames straight on hid
             // 32 of them in `out_tx`: many seconds of old picture on weak Wi-Fi.
-            while !out.is_closed() && queued(&out) >= 2 {
+            while !out.is_closed() && queued(&out) >= 1 {
                 tokio::time::sleep(Duration::from_millis(2)).await;
             }
             if out.send(frame).await.is_err() {
@@ -2495,6 +2520,12 @@ struct RateControl {
     sent: u32,
     skipped: u32,
     clean_windows: u32,
+    /// Bitrate in use when the link last started to fall behind.
+    failed_bps: u32,
+    /// Between the first cut of a congestion episode and the next raise.
+    cutting: bool,
+    /// The previous window skipped frames too.
+    stalled: bool,
 }
 
 impl RateControl {
@@ -2509,6 +2540,9 @@ impl RateControl {
             sent: 0,
             skipped: 0,
             clean_windows: 0,
+            failed_bps: target_bps,
+            cutting: false,
+            stalled: false,
         }
     }
 
@@ -2527,19 +2561,54 @@ impl RateControl {
         self.sent = 0;
         self.skipped = 0;
         let floor = Self::FLOOR_BPS.min(self.target_bps);
-        let next = if skipped * 10 > sent + skipped {
+        let behind = skipped * 10 > sent + skipped;
+        let stalled_before = std::mem::replace(&mut self.stalled, behind);
+        let next = if behind {
             self.clean_windows = 0;
+            // Wi-Fi pauses for 100-300 ms at any bitrate. One such window is
+            // not congestion: cutting for it only blurs the picture. A link
+            // that is too slow skips most frames or keeps skipping, and above
+            // the rate that failed before the bitrate is the likely cause.
+            if !stalled_before
+                && self.current_bps <= self.failed_bps
+                && skipped * 5 < (sent + skipped) * 2
+            {
+                return None;
+            }
+            // Later cuts of the same episode only drain the queue, they say
+            // nothing about what the link can carry.
+            if !self.cutting {
+                self.cutting = true;
+                self.failed_bps = self.current_bps;
+            }
             // The share that got through says how far off the bitrate is.
             let share = (sent as f64 / (sent + skipped) as f64).clamp(0.4, 0.8);
             ((self.current_bps as f64 * share) as u32).max(floor)
         } else if skipped == 0 {
             self.clean_windows += 1;
-            // Climb slowly: overshooting refills the queue with old picture.
-            if self.clean_windows < 5 {
+            // Climb fast while well below the rate that failed, so a short
+            // stall does not blur the picture for minutes. Near it climb
+            // slowly: overshooting refills the queue with old picture.
+            let safe = self.failed_bps / 5 * 4;
+            let fast = self.current_bps < safe;
+            // Clean well above the rate that failed: the link got better (new
+            // Wi-Fi band, closer to the router), so that rate says nothing now.
+            let better = self.current_bps > self.failed_bps / 10 * 11;
+            if self.clean_windows < if fast || better { 2 } else { 5 } {
                 return None;
             }
             self.clean_windows = 0;
-            (self.current_bps / 100 * 115).min(self.target_bps)
+            self.cutting = false;
+            let next = if fast {
+                (self.current_bps / 2 * 3).min(safe)
+            } else if self.current_bps / 3 * 2 > self.failed_bps {
+                self.current_bps / 2 * 3
+            } else if better {
+                self.current_bps / 4 * 5
+            } else {
+                self.current_bps / 100 * 115
+            };
+            next.min(self.target_bps)
         } else {
             self.clean_windows = 0;
             return None;
@@ -2586,6 +2655,312 @@ mod rate_control_tests {
         assert!(rc.current_bps < 4_000_000);
         run(&mut rc, &mut now, 120, 0);
         assert_eq!(rc.current_bps, 8_100_000);
+    }
+
+    #[test]
+    fn a_short_stall_recovers_within_half_a_minute() {
+        let mut now = Instant::now();
+        let mut rc = RateControl::new(8_100_000, now);
+        run(&mut rc, &mut now, 6, 50);
+        assert_eq!(rc.current_bps, RateControl::FLOOR_BPS);
+        run(&mut rc, &mut now, 30, 0);
+        assert_eq!(rc.current_bps, 8_100_000);
+    }
+
+    /// A link that really carries only 2 Mbps must not be flooded again and
+    /// again by the fast climb.
+    #[test]
+    fn a_slow_link_is_rarely_overshot() {
+        let mut now = Instant::now();
+        let mut rc = RateControl::new(8_100_000, now);
+        run(&mut rc, &mut now, 6, 50);
+        let (mut over, mut worst) = (0, 0);
+        for sec in 0..120 {
+            let too_fast = rc.current_bps > 2_000_000;
+            if sec >= 20 {
+                over += u32::from(too_fast);
+                worst = worst.max(rc.current_bps);
+            }
+            run(&mut rc, &mut now, 1, if too_fast { 20 } else { 0 });
+        }
+        assert!(over <= 15, "{over} s of 100 above the link rate");
+        assert!(worst < 2_600_000, "{worst}");
+    }
+
+    /// A dip while the bitrate is still low must not hold it down once the
+    /// link is good again.
+    #[test]
+    fn a_link_that_gets_better_is_used_again_soon() {
+        let mut now = Instant::now();
+        let mut rc = RateControl::new(8_100_000, now);
+        run(&mut rc, &mut now, 6, 50);
+        while rc.current_bps < 2_000_000 {
+            run(&mut rc, &mut now, 1, 0);
+        }
+        run(&mut rc, &mut now, 3, 50);
+        let mut secs = 0;
+        while rc.current_bps < 8_100_000 && secs < 300 {
+            run(&mut rc, &mut now, 1, 0);
+            secs += 1;
+        }
+        println!("back at the target after {secs} s");
+        assert!(secs <= 40, "{secs} s");
+    }
+
+    /// Wi-Fi jitter: a 250 ms pause every third second, at any bitrate.
+    #[test]
+    fn isolated_wifi_pauses_do_not_lower_the_bitrate() {
+        let mut now = Instant::now();
+        let mut rc = RateControl::new(8_100_000, now);
+        for _ in 0..30 {
+            run(&mut rc, &mut now, 1, 15);
+            run(&mut rc, &mut now, 2, 0);
+        }
+        assert_eq!(rc.current_bps, 8_100_000);
+    }
+
+    /// 90 s of 60 fps video through the real bitrate and window rules over a
+    /// simulated link, 1 ms at a time. `link` gives the kbps at a time in ms,
+    /// `loss` the share of packets lost at random and sent again, `buffer_ms`
+    /// the queue the link holds before it drops packets.
+    /// Returns the kbps delivered and the median and 95th percentile age in ms
+    /// of a frame once it and all before it arrived, and the share of packets
+    /// lost, from second 30 on.
+    fn stream(
+        base_ms: u64,
+        target_bps: u32,
+        loss: f64,
+        buffer_ms: f64,
+        link: impl Fn(u64) -> f64,
+    ) -> (f64, u64, u64, f64) {
+        use std::collections::{BTreeSet, VecDeque};
+        const PACKET: f64 = 1200.0;
+        let start = Instant::now();
+        let mut rc = RateControl::new(target_bps, start);
+        let mut window = crate::link_window::SendWindow::new(base_ms as f64);
+        let mut limit = window.update(base_ms as f64, 0) as f64;
+        let at_ms = |t: u64| start + Duration::from_millis(t);
+        let mut congestion = planetdesk_core::congestion::VideoCongestion::new(start, 1200);
+        // Frames not yet handed to the link: bytes left and birth time.
+        let mut frames: VecDeque<(f64, u64)> = VecDeque::new();
+        // Lost packets to send again: bytes, number.
+        let mut again: VecDeque<(f64, u64)> = VecDeque::new();
+        // Packets on the link: bytes, sent at, number, dropped by a full buffer.
+        let mut wire: VecDeque<(f64, u64, u64, bool)> = VecDeque::new();
+        let (mut queued, mut arrived, mut gone) = (0.0, 0u64, 0u64);
+        // Packets past the link: news due at, bytes, sent at, number, lost.
+        let mut news: VecDeque<(u64, f64, u64, u64, bool)> = VecDeque::new();
+        // Last packet and birth time of each frame not yet complete.
+        let mut ends: VecDeque<(u64, u64)> = VecDeque::new();
+        // Arrived out of order, and the first number still missing.
+        let (mut early, mut missing, mut numbered) = (BTreeSet::new(), 0u64, 0u64);
+        // Not yet acknowledged, and of those the ones not known to be lost.
+        let (mut unacked, mut in_flight) = (0.0, 0.0);
+        let (mut credit, mut sent_tick) = (0.0f64, 0.0);
+        let mut srtt = base_ms as f64;
+        let mut cwnd_limited = false;
+        let mut seed = 0x9E37_79B9_7F4A_7C15u64;
+        let (mut bytes, mut ages) = (0.0, Vec::new());
+        let (mut next_frame, mut count) = (0, 0u64);
+        for t in 0..90_000u64 {
+            if t >= next_frame {
+                count += 1;
+                next_frame = count * 1000 / 60;
+                let skip = frames.len() > 1;
+                rc.frame(skip, start + Duration::from_millis(t));
+                if !skip {
+                    frames.push_back((rc.current_bps as f64 / 8.0 / 60.0, t));
+                }
+            }
+            while news.front().is_some_and(|n| n.0 <= t) {
+                let (_, size, sent, number, lost) = news.pop_front().unwrap();
+                in_flight -= size;
+                if lost {
+                    congestion.lost(at_ms(t), size as u64, false);
+                    again.push_back((size, number));
+                } else {
+                    unacked -= size;
+                    srtt += ((t - sent) as f64 - srtt) / 8.0;
+                    congestion.acked(at_ms(t), at_ms(sent), size as u64, !cwnd_limited);
+                }
+            }
+            loop {
+                cwnd_limited = in_flight + PACKET > congestion.bytes() as f64;
+                if cwnd_limited {
+                    break;
+                }
+                let (size, number) = if let Some(packet) = again.pop_front() {
+                    packet
+                } else {
+                    let Some((left, born)) = frames.front_mut() else {
+                        break;
+                    };
+                    if unacked + PACKET > limit {
+                        break;
+                    }
+                    let size = left.min(PACKET);
+                    *left -= size;
+                    let number = numbered;
+                    numbered += 1;
+                    unacked += size;
+                    if *left <= 0.0 {
+                        ends.push_back((number, *born));
+                        frames.pop_front();
+                    }
+                    (size, number)
+                };
+                let full = buffer_ms.is_finite()
+                    && queued + size > (link(t) / 8.0 * buffer_ms).max(4.0 * PACKET);
+                if !full {
+                    queued += size;
+                }
+                wire.push_back((size, t, number, full));
+                in_flight += size;
+                sent_tick += size;
+            }
+            credit += link(t) / 8.0;
+            while wire.front().is_some_and(|p| p.3 || p.0 <= credit) {
+                let (size, sent, number, full) = wire.pop_front().unwrap();
+                if !full {
+                    credit -= size;
+                    queued -= size;
+                }
+                seed ^= seed << 13;
+                seed ^= seed >> 7;
+                seed ^= seed << 17;
+                let lost = full || ((seed >> 11) as f64 / (1u64 << 53) as f64) < loss;
+                if t >= 30_000 {
+                    arrived += u64::from(!lost);
+                    gone += u64::from(lost);
+                }
+                news.push_back((t + base_ms, size, sent, number, lost));
+                if lost {
+                    continue;
+                }
+                early.insert(number);
+                while early.remove(&missing) {
+                    missing += 1;
+                }
+                if t >= 30_000 {
+                    bytes += size;
+                }
+                while ends.front().is_some_and(|e| e.0 < missing) {
+                    let (_, born) = ends.pop_front().unwrap();
+                    if t >= 30_000 {
+                        ages.push(t + base_ms / 2 - born);
+                    }
+                }
+            }
+            if wire.is_empty() {
+                credit = 0.0;
+            }
+            if t % 50 == 0 {
+                limit = window.update(srtt, sent_tick as u64) as f64;
+                sent_tick = 0.0;
+            }
+        }
+        ages.sort_unstable();
+        let at = |p: usize| ages[ages.len() * p / 100];
+        let lost = gone as f64 / (gone + arrived).max(1) as f64;
+        (bytes * 8.0 / 60_000.0, at(50), at(95), lost)
+    }
+
+    /// Random loss on a link with room to spare must not blur the picture.
+    #[test]
+    fn random_loss_does_not_lower_the_bitrate() {
+        let mut bad = Vec::new();
+        for (name, base, target, kbps) in [
+            ("5 GHz Wi-Fi", 3, 30_000, 200_000.0),
+            ("2.4 GHz Wi-Fi", 15, 8_100, 30_000.0),
+            ("fiber", 20, 20_000, 100_000.0),
+            ("4G", 50, 8_100, 20_000.0),
+            ("other continent", 150, 20_000, 100_000.0),
+        ] {
+            for loss in [0.001, 0.005, 0.01, 0.02, 0.05] {
+                let (got, mid, high, _) = stream(base, target * 1000, loss, 1000.0, |_| kbps);
+                let line = format!(
+                    "{name} {:.1}% loss: {got:.0} of {target} kbps, age {mid} ms, p95 {high} ms",
+                    loss * 100.0
+                );
+                println!("{line}");
+                if got < target as f64 * 0.8 || mid > base * 2 + 50 {
+                    bad.push(line);
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+
+    /// Routers with little memory drop packets before any delay shows. Those
+    /// losses are ours: the link must not be flooded.
+    #[test]
+    fn a_full_link_with_a_small_buffer_is_not_flooded() {
+        let mut bad = Vec::new();
+        for (name, base, target, kbps) in [
+            ("2 Mbps", 40, 8_100, 2_000.0),
+            ("5 Mbps", 20, 20_000, 5_000.0),
+            ("10 Mbps", 50, 30_000, 10_000.0),
+            ("5 Mbps far away", 150, 20_000, 5_000.0),
+        ] {
+            for buffer_ms in [15.0, 30.0, 60.0] {
+                let (got, mid, high, lost) =
+                    stream(base, target * 1000, 0.0, buffer_ms, |_| kbps);
+                let line = format!(
+                    "{name}, {buffer_ms} ms buffer: {got:.0} kbps, age {mid} ms, p95 {high} ms, {:.1}% lost",
+                    lost * 100.0
+                );
+                println!("{line}");
+                if got < kbps * 0.7 || lost > 0.05 {
+                    bad.push(line);
+                }
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
+    }
+    /// Both rules together on links unlike the one they were tuned on.
+    #[test]
+    fn video_suits_many_kinds_of_links() {
+        type Link = Box<dyn Fn(u64) -> f64>;
+        fn pausing(kbps: f64, every: u64, length: u64) -> Link {
+            Box::new(move |t| if t % every < length { 0.0 } else { kbps })
+        }
+        // name, round trip ms, target kbps, lowest kbps wanted, link
+        let links: Vec<(&str, u64, u32, f64, Link)> = vec![
+            ("wired LAN", 1, 30_000, 29_000.0, pausing(900_000.0, 1, 0)),
+            ("5 GHz Wi-Fi", 3, 30_000, 29_000.0, pausing(200_000.0, 1, 0)),
+            ("jittery Wi-Fi", 15, 8_100, 5_000.0, pausing(11_000.0, 3000, 250)),
+            ("very jittery Wi-Fi", 15, 8_100, 4_000.0, pausing(11_000.0, 1000, 150)),
+            ("fiber", 20, 20_000, 19_000.0, pausing(100_000.0, 1, 0)),
+            ("other continent", 150, 20_000, 19_000.0, pausing(100_000.0, 1, 0)),
+            ("4G", 50, 8_100, 5_000.0, pausing(20_000.0, 3000, 200)),
+            ("weak 4G", 80, 8_100, 1_500.0, pausing(3_000.0, 3000, 200)),
+            ("ADSL upload", 35, 8_100, 500.0, pausing(1_000.0, 1, 0)),
+            ("satellite", 600, 8_100, 7_500.0, pausing(20_000.0, 1, 0)),
+            (
+                "drop from 50 to 4 Mbps",
+                20,
+                20_000,
+                2_500.0,
+                Box::new(|t| if t < 40_000 { 50_000.0 } else { 4_000.0 }),
+            ),
+            (
+                "recovery from 1 to 50 Mbps",
+                20,
+                8_100,
+                6_000.0,
+                Box::new(|t| if t < 30_000 { 1_000.0 } else { 50_000.0 }),
+            ),
+        ];
+        let mut bad = Vec::new();
+        for (name, base, target, want, link) in links {
+            let (kbps, mid, high, _) = stream(base, target * 1000, 0.0, f64::INFINITY, link);
+            let line = format!("{name}: {kbps:.0} kbps, frame age {mid} ms, p95 {high} ms");
+            println!("{line}");
+            if kbps < want || mid > base / 2 + 150 {
+                bad.push(line);
+            }
+        }
+        assert!(bad.is_empty(), "{bad:#?}");
     }
 
     #[test]
@@ -2919,7 +3294,7 @@ async fn start_video_gpu(
                 // every frame would wait its turn, so latency snowballs by
                 // seconds. Skip encoding instead: an un-encoded frame breaks
                 // no reference chain, and the next one shows the live screen.
-                let skip = sent_first && !refresh && queued(&out_tx) > 3;
+                let skip = sent_first && !refresh && queued(&out_tx) > 1;
                 if let Some(bps) = rate.frame(skip, Instant::now()) {
                     let applied = enc.set_bitrate(bps);
                     info!(kbps = bps / 1000, applied, "bitrate fitted to the link");
@@ -3099,7 +3474,7 @@ async fn start_video_cpu(
                 };
                 // While the link is behind, wait with the newest picture instead
                 // of encoding every one into the queue.
-                while sent_first && queued(&out_tx) > 3 {
+                while sent_first && queued(&out_tx) > 1 {
                     if stop_enc.load(Ordering::Relaxed) || out_tx.is_closed() {
                         break 'encode;
                     }

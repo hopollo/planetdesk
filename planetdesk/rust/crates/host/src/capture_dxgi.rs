@@ -530,6 +530,16 @@ mod imp {
         Ok(handle)
     }
 
+    /// When the next frame may be taken. Counting from the previous due time
+    /// keeps the average rate exact; after a pause it restarts from now.
+    fn next_due(due: Instant, now: Instant, interval: Duration) -> Instant {
+        if now > due + interval {
+            now + interval
+        } else {
+            due + interval
+        }
+    }
+
     /// One capture run on the current (fresh) thread. Returns the failure
     /// count to carry over when duplication is lost.
     #[allow(clippy::too_many_arguments)]
@@ -554,10 +564,13 @@ mod imp {
                 return failures + 1;
             }
         };
-        let mut last_send = Instant::now() - min_interval;
+        let mut due = Instant::now();
         while !stop.load(Ordering::Relaxed) {
-            if !min_interval.is_zero() && last_send.elapsed() < min_interval {
-                std::thread::sleep(min_interval - last_send.elapsed());
+            // Wake a little early and wait in AcquireNextFrame: sleeping the
+            // whole interval overshoots the vblank and picks frames up late.
+            let early = (due - min_interval / 8).saturating_duration_since(Instant::now());
+            if !early.is_zero() {
+                std::thread::sleep(early);
                 continue;
             }
             match dupl.acquire(8) {
@@ -570,7 +583,7 @@ mod imp {
                     }
                     failures = 0;
                     frame.ts_us = started.elapsed().as_micros() as u64;
-                    last_send = Instant::now();
+                    due = next_due(due, Instant::now(), min_interval);
                     if tx.try_send(frame).is_err() {
                         // Consumer is behind: keep the newest frame only.
                         tracing::trace!("capture frame dropped, consumer busy");

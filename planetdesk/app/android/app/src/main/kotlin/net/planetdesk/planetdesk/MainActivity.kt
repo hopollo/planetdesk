@@ -13,6 +13,7 @@ import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.content.pm.PackageManager
 import android.net.Uri
+import android.net.wifi.WifiManager
 import android.os.Bundle
 import android.provider.OpenableColumns
 import android.view.Gravity
@@ -170,6 +171,8 @@ class MainActivity : FlutterActivity() {
             .setMethodCallHandler { call, result ->
                 when (call.method) {
                     "attach" -> {
+                        holdLowLatencyWifi(true)
+                        matchDisplayTo(streamFps)
                         if (surfaceViewEnabled && attachSurfaceView(result)) return@setMethodCallHandler
                         surfaceViewEnabled = false
                         val entry = videoTexture ?: flutterEngine.renderer.createSurfaceTexture().also {
@@ -182,9 +185,28 @@ class MainActivity : FlutterActivity() {
                         )
                     }
                     "detach" -> {
+                        holdLowLatencyWifi(false)
+                        matchDisplayTo(0)
                         VideoBridge.nativeSetSurface(null)
                         result.success(true)
                     }
+                    "setFrameRate" -> {
+                        streamFps = call.argument<Int>("fps") ?: 60
+                        matchDisplayTo(streamFps)
+                        result.success(true)
+                    }
+                    "screenRate" -> {
+                        @Suppress("DEPRECATION")
+                        val screen = windowManager.defaultDisplay
+                        result.success(screen.refreshRate.toDouble())
+                    }
+                    "canDecode" -> result.success(
+                        canDecode(
+                            call.argument<Int>("width") ?: 0,
+                            call.argument<Int>("height") ?: 0,
+                            call.argument<Int>("fps") ?: 60,
+                        )
+                    )
                     // Physical-pixel rect of the picture inside the Flutter view.
                     "setVideoRect" -> {
                         val left = call.argument<Number>("left")?.toFloat() ?: 0f
@@ -462,6 +484,66 @@ class MainActivity : FlutterActivity() {
 
     // ---- native video surface ----------------------------------------------
 
+    private var wifiLock: WifiManager.WifiLock? = null
+
+    /**
+     * Turns Wi-Fi power saving off during a session. Android applies it only
+     * while the app is on screen, so no pause handling is needed.
+     */
+    private fun holdLowLatencyWifi(hold: Boolean) {
+        runCatching {
+            val lock = wifiLock ?: (applicationContext.getSystemService(WIFI_SERVICE) as WifiManager)
+                .createWifiLock(WifiManager.WIFI_MODE_FULL_LOW_LATENCY, "planetdesk:session")
+                .also {
+                    it.setReferenceCounted(false)
+                    wifiLock = it
+                }
+            if (hold) lock.acquire() else if (lock.isHeld) lock.release()
+        }
+    }
+
+    /** True when a hardware H.264 decoder declares this size at this rate. */
+    private fun canDecode(width: Int, height: Int, fps: Int): Boolean = runCatching {
+        android.media.MediaCodecList(android.media.MediaCodecList.REGULAR_CODECS).codecInfos.any {
+            !it.isEncoder && it.isHardwareAccelerated &&
+                it.supportedTypes.any { type -> type.equals("video/avc", true) } &&
+                it.getCapabilitiesForType("video/avc").videoCapabilities
+                    ?.areSizeAndRateSupported(width, height, fps.toDouble()) == true
+        }
+    }.getOrDefault(false)
+
+    private var streamFps = 60
+
+    /**
+     * Asks for the fastest display mode that shows a stream of [fps] evenly: a
+     * picture then waits less for the next refresh. A mode that is not a
+     * multiple of the stream rate (60 fps on 90 Hz) would judder, so it is only
+     * used when the stream is faster than every matching mode. 0 gives the
+     * choice back to the system. The user's own refresh rate setting still wins.
+     */
+    @Suppress("DEPRECATION")
+    private fun matchDisplayTo(fps: Int) {
+        runCatching {
+            val screen = windowManager.defaultDisplay
+            val current = screen.mode
+            val modes = screen.supportedModes.filter {
+                it.physicalWidth == current.physicalWidth &&
+                    it.physicalHeight == current.physicalHeight
+            }
+            val mode = if (fps <= 0) null else {
+                modes.filter {
+                    val hz = Math.round(it.refreshRate)
+                    hz >= fps && hz % fps == 0
+                }.maxByOrNull { it.refreshRate }
+                    ?: modes.maxByOrNull { it.refreshRate }
+            }
+            val attributes = window.attributes
+            attributes.preferredDisplayModeId = mode?.modeId ?: 0
+            window.attributes = attributes
+            android.util.Log.i("planetdesk", "display mode for $fps fps: ${mode?.refreshRate} Hz")
+        }
+    }
+
     /**
      * Creates the SurfaceView behind Flutter (index 0 of the content frame).
      * It starts 1x1 so the platform creates its Surface immediately; the real
@@ -527,6 +609,8 @@ class MainActivity : FlutterActivity() {
     }
 
     private fun hideVideo() {
+        holdLowLatencyWifi(false)
+        matchDisplayTo(0)
         pendingVideoAttach = null
         VideoBridge.nativeSetSurface(null)
         videoView?.visibility = View.GONE
@@ -894,6 +978,7 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        holdLowLatencyWifi(false)
         stopMic()
         stop()
         pendingVideoAttach = null

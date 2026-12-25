@@ -924,6 +924,11 @@ pub extern "C" fn pd_set_quality(client: *mut Client, fps: u32, bitrate_kbps: u3
         let mut s = crate::lock_shared(&shared);
         s.stats.req_fps = fps;
         s.stats.req_kbps = bitrate_kbps;
+        // The first capture request of a link carries these values; a queued
+        // update would only make the host start its encoder twice.
+        if !s.connected {
+            return 1;
+        }
     }
     let env = Envelope {
         seq: 0,
@@ -958,7 +963,14 @@ pub extern "C" fn pd_set_codec(client: *mut Client, codec: *const c_char) -> i32
     if codec != "h264" && codec != "hevc" {
         return -1;
     }
-    crate::lock_shared(&client.shared()).stats.req_codec = codec.clone();
+    {
+        let shared = client.shared();
+        let mut s = crate::lock_shared(&shared);
+        s.stats.req_codec = codec.clone();
+        if !s.connected {
+            return 1;
+        }
+    }
     let env = Envelope {
         seq: 0,
         body: Some(v1::envelope::Body::CaptureUpdate(v1::CaptureUpdate {

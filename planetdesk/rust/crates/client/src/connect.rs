@@ -22,6 +22,8 @@ mod audio;
 pub struct SessionStats {
     /// Smoothed round-trip time in microseconds (loopback RTT is under 1 ms).
     pub rtt_us: u32,
+    /// When the latest pong arrived, `None` until the first one.
+    pub last_pong: Option<Instant>,
     pub fps: f32,
     pub kbps: u32,
     pub frames: u64,
@@ -89,8 +91,32 @@ pub struct DisplayRow {
 }
 
 impl SessionStats {
+    /// Round trip in ms. Pings leave every second, so once pongs stop coming the
+    /// wait itself is the round trip: a frozen link must not keep a good value.
     pub fn rtt_ms(&self) -> f32 {
-        self.rtt_us as f32 / 1000.0
+        let measured = self.rtt_us as f32 / 1000.0;
+        match self.last_pong.map(|at| at.elapsed()) {
+            Some(age) if age > Duration::from_secs(2) => {
+                measured.max((age.as_secs_f32() - 1.0) * 1000.0)
+            }
+            _ => measured,
+        }
+    }
+}
+
+#[cfg(test)]
+mod rtt_tests {
+    use super::*;
+
+    #[test]
+    fn a_silent_link_does_not_keep_a_good_round_trip() {
+        let mut stats = SessionStats { rtt_us: 20_000, ..Default::default() };
+        assert_eq!(stats.rtt_ms(), 20.0);
+        stats.last_pong = Some(Instant::now());
+        assert_eq!(stats.rtt_ms(), 20.0);
+        stats.last_pong = Instant::now().checked_sub(Duration::from_secs(5));
+        assert!(stats.last_pong.is_some());
+        assert!(stats.rtt_ms() >= 4000.0);
     }
 }
 
@@ -924,6 +950,7 @@ async fn run_stream(
                         s.stats.caps_lock = p.caps_lock;
                         s.stats.num_lock = p.num_lock;
                         s.stats.scroll_lock = p.scroll_lock;
+                        s.stats.last_pong = Some(Instant::now());
                         // Exponentially smoothed so the chip does not jitter every ping.
                         s.stats.rtt_us = if s.stats.rtt_us == 0 {
                             sample.min(u32::MAX as u64) as u32

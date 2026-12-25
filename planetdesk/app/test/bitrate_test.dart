@@ -2,6 +2,26 @@ import 'package:flutter_test/flutter_test.dart';
 import 'package:planetdesk/core/models.dart';
 
 void main() {
+  test('automatic frame rate follows the real screen rate', () {
+    expect(autoFrameRate(60), 60);
+    expect(autoFrameRate(75), 60);
+    expect(autoFrameRate(90), 90);
+    expect(autoFrameRate(119.88), 120);
+    expect(autoFrameRate(144), 120);
+    // A screen that reports nothing.
+    expect(autoFrameRate(0), 60);
+  });
+
+  test('fast streams get more bitrate on the same network only', () {
+    const p = QualityPreset.performance;
+    expect(presetBitrateKbps(p, 60, lan: true), 8100);
+    expect(presetBitrateKbps(p, 90, lan: true), 10100);
+    expect(presetBitrateKbps(p, 120, lan: true), 12200);
+    expect(presetBitrateKbps(p, 144, lan: true), 12200);
+    expect(presetBitrateKbps(p, 30, lan: true), 8100);
+    expect(presetBitrateKbps(p, 120, lan: false), 8100);
+  });
+
   group('snapBitrateKbps', () {
     test('rounds to the 0.1 Mbps grid', () {
       expect(snapBitrateKbps(8123), 8100);

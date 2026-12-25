@@ -354,6 +354,45 @@ class NativeSession {
     }
   }
 
+  /// Asks Android for a screen refresh rate that fits a stream of [fps].
+  Future<void> matchDisplay(int fps) async {
+    if (defaultTargetPlatform != TargetPlatform.android || kIsWeb) return;
+    try {
+      await _video.invokeMethod<void>('setFrameRate', {'fps': fps});
+    } catch (e) {
+      debugPrint('display rate request failed: $e');
+    }
+  }
+
+  /// The screen's refresh rate right now, asked from Android because Flutter's
+  /// own value can stay at what the screen ran at when the app opened. 0 when
+  /// unknown.
+  Future<double> screenRate() async {
+    if (defaultTargetPlatform != TargetPlatform.android || kIsWeb) return 0;
+    try {
+      return await _video.invokeMethod<double>('screenRate') ?? 0;
+    } catch (e) {
+      debugPrint('screen rate check failed: $e');
+      return 0;
+    }
+  }
+
+  /// True when this device's hardware decoder declares it keeps up with [fps].
+  Future<bool> canDecode(int width, int height, int fps) async {
+    if (defaultTargetPlatform != TargetPlatform.android || kIsWeb) return false;
+    try {
+      return await _video.invokeMethod<bool>('canDecode', {
+            'width': width,
+            'height': height,
+            'fps': fps,
+          }) ??
+          false;
+    } catch (e) {
+      debugPrint('decoder check failed: $e');
+      return false;
+    }
+  }
+
   /// Hides the native video layer when the session view goes away.
   Future<void> hideVideo() async {
     if (defaultTargetPlatform != TargetPlatform.android || kIsWeb) return;

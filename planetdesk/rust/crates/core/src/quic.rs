@@ -155,6 +155,7 @@ pub fn server_endpoint(addr: SocketAddr, identity: &Identity) -> Result<Endpoint
     // which then skips frames and sends the live screen instead. 128 KiB still
     // carries 100 Mbps at a 10 ms round trip.
     transport.send_window(128 * 1024);
+    transport.congestion_controller_factory(Arc::new(crate::congestion::VideoCongestionConfig));
     cfg.transport_config(Arc::new(transport));
 
     Ok(Endpoint::server(cfg, addr)?)

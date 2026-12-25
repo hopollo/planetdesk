@@ -431,6 +431,13 @@ pub(crate) fn contains_idr(data: &[u8]) -> bool {
     false
 }
 
+/// True when the HEVC Annex-B stream contains a random access slice
+/// (NAL types 16 to 21).
+pub(crate) fn contains_hevc_irap(data: &[u8]) -> bool {
+    data.windows(4)
+        .any(|w| w[..3] == [0, 0, 1] && (16..=21).contains(&((w[3] >> 1) & 0x3f)))
+}
+
 pub fn available_encoders() -> Vec<&'static str> {
     vec!["h264", "hevc", "h264-software"]
 }
@@ -438,6 +445,13 @@ pub fn available_encoders() -> Vec<&'static str> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[test]
+    fn hevc_keyframes_are_recognised() {
+        // VPS (32), then IDR_W_RADL (19), against a plain TRAIL_R (1).
+        assert!(contains_hevc_irap(&[0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x26, 1]));
+        assert!(!contains_hevc_irap(&[0, 0, 0, 1, 0x40, 1, 0, 0, 1, 0x02, 1]));
+    }
 
     #[test]
     fn software_scale_shrinks_only_large_screens() {

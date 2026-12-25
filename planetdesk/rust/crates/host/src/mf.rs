@@ -255,6 +255,9 @@ pub struct MfEncoder {
     output_provides_samples: bool,
     output_size_hint: u32,
     need_input: bool,
+    /// Frames in a row that came out only after the next input. Such an encoder
+    /// really holds pictures, so waiting for them would only cost time.
+    late_outputs: u32,
     width: u32,
     height: u32,
     fps: u32,
@@ -624,6 +627,7 @@ impl MfEncoder {
             output_provides_samples: provides,
             output_size_hint: stream_info.cbSize.max(2 * 1024 * 1024),
             need_input: true,
+            late_outputs: 0,
             width,
             height,
             fps,
@@ -800,9 +804,15 @@ impl MfEncoder {
             return Ok(Vec::new());
         };
         let mut out = Vec::new();
-        let deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        let mut deadline = std::time::Instant::now() + std::time::Duration::from_millis(50);
+        // Encoders that queue several inputs ask for the next one before this
+        // frame is out. Returning then left each picture inside the encoder
+        // until later calls, so wait for it, unless it never comes in time.
+        let mut asked = false;
         while std::time::Instant::now() < deadline {
-            match unsafe { events.GetEvent(MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(0)) } {
+            // Flag 1 = do not wait: once input was asked for, no event may follow.
+            let flag = MEDIA_EVENT_GENERATOR_GET_EVENT_FLAGS(asked as u32);
+            match unsafe { events.GetEvent(flag) } {
                 Ok(event) => {
                     let kind = unsafe { event.GetType()? };
                     tracing::trace!(kind, "mft event");
@@ -810,11 +820,22 @@ impl MfEncoder {
                         // Exactly one ProcessOutput per event: draining in a loop
                         // makes async MFTs answer E_UNEXPECTED.
                         out.extend(self.collect_once()?);
+                        if asked && !out.is_empty() {
+                            self.late_outputs = 0;
+                            break;
+                        }
                         continue;
                     }
                     if kind == METransformNeedInput.0 as u32 {
                         self.need_input = true;
-                        break;
+                        if !out.is_empty() || self.late_outputs >= 10 {
+                            break;
+                        }
+                        if !asked {
+                            asked = true;
+                            deadline = std::time::Instant::now()
+                                + std::time::Duration::from_millis(15);
+                        }
                     }
                     // Status/other notifications: draining the queue is enough.
                     if kind
@@ -823,8 +844,12 @@ impl MfEncoder {
                         break;
                     }
                 }
+                Err(_) if asked => std::thread::sleep(std::time::Duration::from_micros(200)),
                 Err(_) => std::thread::sleep(std::time::Duration::from_millis(1)),
             }
+        }
+        if asked && out.is_empty() {
+            self.late_outputs += 1;
         }
         Ok(out)
     }
@@ -978,7 +1003,10 @@ impl MfEncoder {
         if bytes.is_empty() {
             return Ok(Vec::new());
         }
-        let keyframe = crate::encode::contains_idr(&bytes);
+        let keyframe = match self.codec {
+            VideoCodec::Hevc => crate::encode::contains_hevc_irap(&bytes),
+            _ => crate::encode::contains_idr(&bytes),
+        };
         if keyframe {
             self.keyframes += 1;
         }
@@ -1206,4 +1234,93 @@ fn bgra_to_nv12(bgra: &[u8], width: u32, height: u32) -> Vec<u8> {
         }
     }
     out
+}
+
+/// Needs a real GPU encoder, so it only runs on request:
+/// `cargo test -p planetdesk-host --release encoder_output_lag -- --ignored --nocapture`
+#[cfg(test)]
+mod lag_tests {
+    use super::*;
+    use std::time::{Duration, Instant};
+
+    /// Forces a keyframe on one call and counts how many calls later it comes
+    /// out. Anything above 0 is a whole frame of added delay.
+    #[test]
+    #[ignore]
+    fn encoder_output_lag() {
+        for (w, h) in [(1920u32, 1080u32), (3840, 2160)] {
+            for codec in [VideoCodec::H264, VideoCodec::Hevc] {
+                measure(w, h, codec);
+            }
+        }
+    }
+
+    fn measure(w: u32, h: u32, codec: VideoCodec) {
+        let (device, _context) = crate::capture_dxgi::create_device().expect("device");
+        let mut enc = match MfEncoder::new_shared(&device, w, h, 20_000_000, 60, codec) {
+            Ok(e) => e,
+            Err(e) => {
+                println!("{w}x{h} {}: no encoder ({e})", codec.as_str());
+                return;
+            }
+        };
+        let desc = D3D11_TEXTURE2D_DESC {
+            Width: w,
+            Height: h,
+            MipLevels: 1,
+            ArraySize: 1,
+            Format: DXGI_FORMAT_B8G8R8A8_UNORM,
+            SampleDesc: DXGI_SAMPLE_DESC {
+                Count: 1,
+                Quality: 0,
+            },
+            Usage: D3D11_USAGE_DEFAULT,
+            BindFlags: D3D11_BIND_SHADER_RESOURCE.0 as u32,
+            CPUAccessFlags: 0,
+            MiscFlags: 0,
+        };
+        let textures: Vec<ID3D11Texture2D> = (0..4)
+            .map(|_| {
+                let mut t = None;
+                unsafe { device.CreateTexture2D(&desc, None, Some(&mut t)) }.expect("texture");
+                t.expect("texture")
+            })
+            .collect();
+        let mut call_ms = Vec::new();
+        let mut lags = Vec::new();
+        let mut asked: Option<usize> = None;
+        let mut empty = 0;
+        let mut several = 0;
+        for i in 0..180usize {
+            let tick = Instant::now();
+            if i >= 30 && i % 30 == 0 {
+                enc.request_keyframe();
+                asked = Some(i);
+            }
+            let out = enc.encode_texture(&textures[i % 4]).expect("encode");
+            call_ms.push(tick.elapsed().as_secs_f64() * 1000.0);
+            match out.len() {
+                0 => empty += 1,
+                1 => {}
+                _ => several += 1,
+            }
+            if out.iter().any(|f| f.keyframe) {
+                if let Some(at) = asked.take() {
+                    lags.push(i - at);
+                }
+            }
+            if let Some(rest) = Duration::from_micros(16_667).checked_sub(tick.elapsed()) {
+                std::thread::sleep(rest);
+            }
+        }
+        call_ms.sort_by(|a, b| a.total_cmp(b));
+        println!(
+            "{w}x{h} {} [{}] async={} call median={:.2} ms p95={:.2} ms, keyframe lag in frames={lags:?}, empty={empty} several={several}",
+            codec.as_str(),
+            enc.name(),
+            enc.events.is_some(),
+            call_ms[call_ms.len() / 2],
+            call_ms[call_ms.len() * 95 / 100],
+        );
+    }
 }

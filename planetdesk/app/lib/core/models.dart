@@ -16,6 +16,7 @@ class Device {
   });
 
   final String id;
+
   /// Stable id the relay routes to. Present for hosts published by a
   /// signed-in PC.
   final String? relayId;
@@ -45,41 +46,41 @@ class Device {
   bool get canWake => !online && (mac?.isNotEmpty ?? false);
 
   Map<String, dynamic> toJson() => {
-        'id': id,
-        if (relayId != null) 'relayId': relayId,
-        'name': name,
-        'os': os,
-        'online': online,
-        'address': address,
-        if (lanCertHash != null) 'lanCertHash': lanCertHash,
-        if (lastSeen != null) 'lastSeen': lastSeen,
-        if (hostVersion != null) 'hostVersion': hostVersion,
-        if (mac != null) 'mac': mac,
-        if (broadcast != null) 'broadcast': broadcast,
-        'tags': tags,
-      };
+    'id': id,
+    if (relayId != null) 'relayId': relayId,
+    'name': name,
+    'os': os,
+    'online': online,
+    'address': address,
+    if (lanCertHash != null) 'lanCertHash': lanCertHash,
+    if (lastSeen != null) 'lastSeen': lastSeen,
+    if (hostVersion != null) 'hostVersion': hostVersion,
+    if (mac != null) 'mac': mac,
+    if (broadcast != null) 'broadcast': broadcast,
+    'tags': tags,
+  };
 
   factory Device.fromJson(Map<String, dynamic> json) => Device(
-        id: json['id'] as String,
-        relayId: json['relayId'] as String?,
-        name: json['name'] as String? ?? 'Device',
-        os: json['os'] as String? ?? 'windows',
-        online: json['online'] as bool? ?? false,
-        address: json['address'] as String? ?? '127.0.0.1:47820',
-        lanCertHash: json['lanCertHash'] as String?,
-        lastSeen: json['lastSeen'] as String?,
-        hostVersion: json['hostVersion'] as String?,
-        mac: json['mac'] as String?,
-        broadcast: json['broadcast'] as String?,
-        tags: (json['tags'] as List?)?.cast<String>() ?? const [],
-      );
+    id: json['id'] as String,
+    relayId: json['relayId'] as String?,
+    name: json['name'] as String? ?? 'Device',
+    os: json['os'] as String? ?? 'windows',
+    online: json['online'] as bool? ?? false,
+    address: json['address'] as String? ?? '127.0.0.1:47820',
+    lanCertHash: json['lanCertHash'] as String?,
+    lastSeen: json['lastSeen'] as String?,
+    hostVersion: json['hostVersion'] as String?,
+    mac: json['mac'] as String?,
+    broadcast: json['broadcast'] as String?,
+    tags: (json['tags'] as List?)?.cast<String>() ?? const [],
+  );
 
   IconLike get icon => switch (os) {
-        'windows' => IconLike.desktop,
-        'macos' => IconLike.laptop,
-        'android' => IconLike.phone,
-        _ => IconLike.device,
-      };
+    'windows' => IconLike.desktop,
+    'macos' => IconLike.laptop,
+    'android' => IconLike.phone,
+    _ => IconLike.device,
+  };
 }
 
 enum IconLike { desktop, laptop, phone, device }
@@ -165,6 +166,25 @@ String bitrateLabel(int kbps) => kbps >= 10000
 /// Framerate choices offered by the "Fréquence d'images" stepper.
 const kFrameRates = <int>[30, 60, 90, 120, 144];
 
+/// Frame rate a session picks by itself on a screen running at [refreshHz]:
+/// 120 or 90 when the screen really shows it, else 60. 144 stays a manual
+/// choice.
+int autoFrameRate(double refreshHz) => refreshHz >= 119
+    ? 120
+    : refreshHz >= 89 && refreshHz < 91
+    ? 90
+    : 60;
+
+/// Bitrate a preset asks for at [fps]. On the same network 90 and 120 fps get
+/// 25% and 50% more, so faster motion does not turn blurry. Elsewhere the
+/// preset is kept: the extra data costs money there.
+int presetBitrateKbps(QualityPreset preset, int fps, {required bool lan}) =>
+    lan && fps > 60
+    ? snapBitrateKbps(
+        preset.bitrateKbps * (1 + (fps.clamp(60, 120) - 60) / 120),
+      )
+    : preset.bitrateKbps;
+
 /// Encoder choices. The host falls back to H.264 when it has no HEVC MFT, so
 /// picking HEVC is always safe; the next CaptureState reports what it used.
 const kVideoCodecs = <String>['h264', 'hevc'];
@@ -204,10 +224,5 @@ const demoDevices = <Device>[
     online: false,
     lastSeen: '2h ago',
   ),
-  Device(
-    id: 'pixel',
-    name: 'Pixel 9',
-    os: 'android',
-    online: true,
-  ),
+  Device(id: 'pixel', name: 'Pixel 9', os: 'android', online: true),
 ];

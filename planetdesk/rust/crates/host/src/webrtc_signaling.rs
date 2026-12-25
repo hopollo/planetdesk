@@ -69,6 +69,58 @@ pub(crate) async fn answer_offer_sink(
         .context("build webrtc peer connection")?;
     let pc: Arc<dyn PeerConnection> = Arc::new(pc);
 
+    let opened = open_channel(
+        &pc,
+        offer_sdp,
+        sink,
+        &mut gather_rx,
+        &mut channel_rx,
+        &mut state_rx,
+    )
+    .await;
+    match opened {
+        Ok((channel, input)) => {
+            let gone = watch_link(pc.clone(), state_rx);
+            let io = crate::server::SessionIo::webrtc(peer_label, channel, pc, Some(input), gone);
+            crate::server::spawn_session(io, cfg);
+            Ok(())
+        }
+        Err(e) => {
+            // Dropping it would leave its driver running.
+            let _ = pc.close().await;
+            Err(e)
+        }
+    }
+}
+
+/// Ends the session when the link fails after it opened, for example when the
+/// controller loses its network or its app is killed. Closing the peer also
+/// frees a writer blocked on the dead link. Stops when the session drops the
+/// returned receiver.
+fn watch_link(pc: Arc<dyn PeerConnection>, mut state_rx: mpsc::Receiver<()>) -> mpsc::Receiver<()> {
+    let (gone_tx, gone_rx) = mpsc::channel(1);
+    tokio::spawn(async move {
+        tokio::select! {
+            _ = gone_tx.closed() => {}
+            Some(()) = state_rx.recv() => {
+                let _ = gone_tx.try_send(());
+                let _ = pc.close().await;
+            }
+        }
+    });
+    gone_rx
+}
+
+/// Negotiates and waits for the reliable channel to be writable. Returns it with
+/// the gamepad input channel. The caller closes `pc` on error.
+async fn open_channel(
+    pc: &Arc<dyn PeerConnection>,
+    offer_sdp: &str,
+    sink: AnswerSink,
+    gather_rx: &mut mpsc::Receiver<()>,
+    channel_rx: &mut mpsc::Receiver<Arc<dyn DataChannel>>,
+    state_rx: &mut mpsc::Receiver<()>,
+) -> Result<(Arc<dyn DataChannel>, Arc<dyn DataChannel>)> {
     // Controller gamepad states ride their own unordered, unreliable channel so
     // a lost packet never head-of-line blocks a newer state behind it. Both
     // sides create it out of band with the same id, so it is never announced
@@ -125,7 +177,6 @@ pub(crate) async fn answer_offer_sink(
         let next = tokio::select! {
             channel = channel_rx.recv() => channel.context("webrtc data channel never arrived")?,
             _ = tokio::time::timeout(remaining, state_rx.recv()) => {
-                let _ = pc.close().await;
                 return Err(anyhow!("webrtc connection failed before the data channel opened"));
             }
         };
@@ -142,20 +193,16 @@ pub(crate) async fn answer_offer_sink(
             Ok(Some(DataChannelEvent::OnClose))
             | Ok(Some(DataChannelEvent::OnClosing))
             | Ok(None) => {
-                let _ = pc.close().await;
                 return Err(anyhow!("webrtc data channel closed before opening"));
             }
             Ok(Some(_)) => continue,
             Err(_) => {
-                let _ = pc.close().await;
                 return Err(anyhow!("webrtc data channel did not open in time"));
             }
         }
     }
 
-    let io = crate::server::SessionIo::webrtc(peer_label, channel, pc, Some(input));
-    crate::server::spawn_session(io, cfg);
-    Ok(())
+    Ok((channel, input))
 }
 
 struct SignalHandler {
@@ -222,6 +269,50 @@ fn ice_servers() -> Vec<RTCIceServer> {
 #[cfg(test)]
 mod tests {
     use super::*;
+
+    #[tokio::test]
+    async fn a_failed_link_ends_the_session_read() {
+        let (gather, _g) = mpsc::channel(1);
+        let (channels, _c) = mpsc::channel(4);
+        let (states, state_rx) = mpsc::channel(1);
+        let handler = Arc::new(SignalHandler {
+            gather,
+            channels,
+            states,
+        });
+        let pc: Arc<dyn PeerConnection> = Arc::new(
+            PeerConnectionBuilder::new()
+                .with_configuration(RTCConfigurationBuilder::new().build())
+                .with_handler(handler.clone())
+                .with_udp_addrs(vec!["127.0.0.1:0".to_string()])
+                .build()
+                .await
+                .unwrap(),
+        );
+        let channel = pc.create_data_channel(CHANNEL_LABEL, None).await.unwrap();
+        let gone = watch_link(pc.clone(), state_rx);
+        let mut io =
+            crate::server::SessionIo::webrtc("test".into(), channel, pc, None, gone);
+        let mut buf = [0u8; 16];
+
+        // A quiet but healthy link keeps the session.
+        let quiet = tokio::time::timeout(Duration::from_millis(100), io.recv.read(&mut buf));
+        assert!(quiet.await.is_err());
+
+        handler
+            .on_connection_state_change(RTCPeerConnectionState::Disconnected)
+            .await;
+        let paused = tokio::time::timeout(Duration::from_millis(100), io.recv.read(&mut buf));
+        assert!(paused.await.is_err(), "a short dropout must not end it");
+
+        handler
+            .on_connection_state_change(RTCPeerConnectionState::Failed)
+            .await;
+        let read = tokio::time::timeout(Duration::from_secs(5), io.recv.read(&mut buf))
+            .await
+            .expect("the read must end");
+        assert!(!matches!(read, Ok(Some(_))));
+    }
 
     #[test]
     fn ice_servers_always_include_stun() {
