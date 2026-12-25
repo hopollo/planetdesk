@@ -351,15 +351,23 @@ impl Drop for NativeWindow {
     }
 }
 
-static SURFACE: Mutex<Option<NativeWindow>> = Mutex::new(None);
+/// The app's video Surface and a number that changes each time it is replaced.
+/// Android destroys the Surface whenever the app leaves the screen and creates
+/// another one on return, so a session must follow it instead of keeping the
+/// one it started with. Generation 0 means the app never provided one.
+static SURFACE: Mutex<(u64, Option<NativeWindow>)> = Mutex::new((0, None));
 
-/// The Surface the next session should render into, if the app set one.
-pub fn current_surface() -> Option<NativeWindow> {
+/// The current Surface with its generation; `None` while the app is hidden.
+pub fn current_surface() -> (u64, Option<NativeWindow>) {
     SURFACE.lock().unwrap().clone()
 }
 
+pub fn surface_generation() -> u64 {
+    SURFACE.lock().unwrap().0
+}
+
 /// JNI entry point: `net.planetdesk.planetdesk.VideoBridge.nativeSetSurface`.
-/// Passing `null` detaches the surface (sessions fall back to software decode).
+/// Passing `null` detaches the surface (sessions wait for the next one).
 #[no_mangle]
 pub extern "C" fn Java_net_planetdesk_planetdesk_VideoBridge_nativeSetSurface(
     env: *mut c_void,
@@ -372,7 +380,12 @@ pub extern "C" fn Java_net_planetdesk_planetdesk_VideoBridge_nativeSetSurface(
         let w = unsafe { ANativeWindow_fromSurface(env, surface) };
         (!w.is_null()).then(|| NativeWindow(w))
     };
-    *SURFACE.lock().unwrap() = window;
+    let mut surface = SURFACE.lock().unwrap();
+    if window.is_none() && surface.1.is_none() {
+        return;
+    }
+    surface.0 += 1;
+    surface.1 = window;
 }
 
 fn cstr(s: &str) -> std::ffi::CString {

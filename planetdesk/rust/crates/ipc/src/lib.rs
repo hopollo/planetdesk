@@ -78,6 +78,10 @@ pub struct Status {
     pub assist_seconds: u64,
     pub settings: SettingsView,
     pub update: UpdateView,
+    /// Name of the device in control of this PC, empty when there is none.
+    pub controller: String,
+    /// Changes with every new controller connection, 0 when there is none.
+    pub controller_session: u64,
 }
 
 /// Background update state reported by the host service.

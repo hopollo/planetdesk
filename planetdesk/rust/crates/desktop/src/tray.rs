@@ -84,6 +84,49 @@ impl Tray {
         })
     }
 
+    /// The only visible sign of a silent update.
+    pub fn notify_updated(&self, lang: crate::i18n::Lang) -> bool {
+        use crate::i18n::{tr, Key};
+        notify(
+            self.hwnd,
+            tr(lang, Key::UpdatedTitle),
+            &format!("Version {}", env!("CARGO_PKG_VERSION")),
+        )
+    }
+
+    /// Says which device takes control of this PC. Runs on its own thread: a
+    /// window hidden in the tray gets no frames to poll from.
+    pub fn watch_controller(&self, lang: crate::i18n::Lang) {
+        use crate::i18n::{tr, Key, Lang};
+        // HWND is not Send; the shell accepts the address from any thread.
+        let address = self.hwnd.0 as usize;
+        let spawned = std::thread::Builder::new()
+            .name("pd-control-watch".into())
+            .spawn(move || {
+                let mut watch = ControlWatch::default();
+                loop {
+                    // An unreachable service is a restart or an update; keep trying.
+                    if let Ok(planetdesk_ipc::Response::Status(status)) =
+                        planetdesk_ipc::request(&planetdesk_ipc::Request::Status)
+                    {
+                        let now = std::time::Instant::now();
+                        if watch.is_new(&status.controller, status.controller_session, now) {
+                            let lang = Lang::from_code(&status.settings.language).unwrap_or(lang);
+                            notify(
+                                HWND(address as *mut _),
+                                tr(lang, Key::ControlledTitle),
+                                &tr(lang, Key::ControlledBy).replace("{}", &status.controller),
+                            );
+                        }
+                    }
+                    std::thread::sleep(std::time::Duration::from_secs(1));
+                }
+            });
+        if let Err(e) = spawned {
+            tracing::warn!(error = %e, "control messages unavailable");
+        }
+    }
+
     /// Non-blocking peek at the next tray action.
     pub fn poll(&self) -> Option<Event> {
         match self.rx.try_recv() {
@@ -321,8 +364,34 @@ fn start_update_check(hwnd: HWND) {
     }
 }
 
+/// Decides when a controller deserves a message: once per session, and not
+/// again when the same device drops and reconnects on a weak link.
+#[derive(Default)]
+struct ControlWatch {
+    session: u64,
+    last: Option<(String, std::time::Instant)>,
+}
+
+impl ControlWatch {
+    const RECONNECT: std::time::Duration = std::time::Duration::from_secs(30);
+
+    fn is_new(&mut self, name: &str, session: u64, now: std::time::Instant) -> bool {
+        if name.is_empty() {
+            return false;
+        }
+        let same_device = self
+            .last
+            .as_ref()
+            .is_some_and(|(last, seen)| last == name && now - *seen < Self::RECONNECT);
+        let new = session != self.session && !same_device;
+        self.session = session;
+        self.last = Some((name.to_string(), now));
+        new
+    }
+}
+
 /// Shows a balloon / toast from the tray icon.
-fn notify(hwnd: HWND, title: &str, text: &str) {
+fn notify(hwnd: HWND, title: &str, text: &str) -> bool {
     let mut data: NOTIFYICONDATAW = unsafe { std::mem::zeroed() };
     data.cbSize = std::mem::size_of::<NOTIFYICONDATAW>() as u32;
     data.hWnd = hwnd;
@@ -335,7 +404,9 @@ fn notify(hwnd: HWND, title: &str, text: &str) {
     let text = to_wide(text);
     let n = text.len().min(data.szInfo.len() - 1);
     data.szInfo[..n].copy_from_slice(&text[..n]);
-    let _ = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) };
+    let shown = unsafe { Shell_NotifyIconW(NIM_MODIFY, &data) }.as_bool();
+    tracing::info!(shown, "tray notification");
+    shown
 }
 
 /// Shows and focuses this process's egui window from the tray thread.
@@ -419,5 +490,38 @@ pub fn release_single_instance() {
             let _ = windows::Win32::System::Threading::ReleaseMutex(handle);
             let _ = windows::Win32::Foundation::CloseHandle(handle);
         }
+    }
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn one_message_per_controller_not_per_reconnect() {
+        let start = std::time::Instant::now();
+        let at = |secs| start + std::time::Duration::from_secs(secs);
+        let mut watch = ControlWatch::default();
+        assert!(!watch.is_new("", 0, at(0)));
+        assert!(watch.is_new("Phone", 1, at(1)));
+        assert!(!watch.is_new("Phone", 1, at(2)));
+        // Dropped, then back within the grace period.
+        assert!(!watch.is_new("", 0, at(3)));
+        assert!(!watch.is_new("Phone", 2, at(10)));
+        // Another device takes over.
+        assert!(watch.is_new("Laptop", 3, at(11)));
+        // A long session stays quiet even after a stall in polling.
+        assert!(!watch.is_new("Laptop", 3, at(500)));
+        // The same device much later is news again.
+        assert!(watch.is_new("Laptop", 4, at(900)));
+    }
+
+    /// Needs a signed-in desktop: shows the real message for a few seconds.
+    #[test]
+    #[ignore]
+    fn update_message_reaches_the_shell() {
+        let tray = Tray::start().expect("tray");
+        assert!(tray.notify_updated(crate::i18n::Lang::En));
+        std::thread::sleep(std::time::Duration::from_secs(4));
     }
 }

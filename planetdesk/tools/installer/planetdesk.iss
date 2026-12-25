@@ -11,7 +11,7 @@
 #define MyAppName "PlanetDesk"
 #define MyAppExeName "planetdesk.exe"
 #define MySetupName "PlanetDesk-Setup.exe"
-#define MyAppVersion "0.1.20"
+#define MyAppVersion "0.1.21"
 #define MyAppPublisher "PlanetDesk"
 #define ServiceName "PlanetDeskHost"
 #define FirewallRuleQuic "PlanetDesk Host (QUIC 47820)"
@@ -109,12 +109,16 @@ Filename: "{app}\{#MyAppExeName}"; Parameters: "--install-service"; \
 
 ; Open the app for the user who ran setup. Without this the only visible sign
 ; of the install was a silent host process until the next logon.
-Filename: "{app}\{#MyAppExeName}"; Description: "Launch PlanetDesk"; Flags: nowait postinstall runasoriginaluser
+Filename: "{app}\{#MyAppExeName}"; Description: "Launch PlanetDesk"; Flags: nowait postinstall skipifsilent runasoriginaluser
 
-; A silent peer-to-peer update asks for this: the same setup reopened the app
-; after the service restart. Interactive installs keep the checkbox above.
-Filename: "{app}\{#MyAppExeName}"; Parameters: "--minimized"; \
-  Flags: nowait runasoriginaluser; Check: RelaunchAfterUpdate
+; Silent update started from the open window of this PC: reopen that window.
+Filename: "{app}\{#MyAppExeName}"; Flags: nowait runasoriginaluser; Check: ReopenWindow
+
+; Any other silent update (automatic, or pushed by a remote controller): back to
+; the tray with a short message, never a window. When the host service started
+; Setup this runs as SYSTEM, and the exe hands over to the signed-in user.
+Filename: "{app}\{#MyAppExeName}"; Parameters: "--minimized --updated"; \
+  Flags: nowait runasoriginaluser; Check: RestartInTray
 
 [UninstallRun]
 Filename: "{sys}\netsh.exe"; Parameters: "advfirewall firewall delete rule name=""{#FirewallRuleApp}"""; Flags: runhidden; RunOnceId: "PlanetDeskRemoveFirewallApp"
@@ -181,7 +185,12 @@ begin
     ExpandConstant('{app}\setup\{#MySetupName}')) <> 0;
 end;
 
-function RelaunchAfterUpdate: Boolean;
+function ReopenWindow: Boolean;
 begin
   Result := WizardSilent and (ExpandConstant('{param:RELAUNCH|0}') = '1');
+end;
+
+function RestartInTray: Boolean;
+begin
+  Result := WizardSilent and not ReopenWindow;
 end;

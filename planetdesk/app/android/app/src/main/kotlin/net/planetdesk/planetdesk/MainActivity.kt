@@ -12,6 +12,9 @@ import android.media.AudioRecord
 import android.media.AudioTrack
 import android.media.MediaRecorder
 import android.content.pm.PackageManager
+import android.net.ConnectivityManager
+import android.net.Network
+import android.net.NetworkCapabilities
 import android.net.Uri
 import android.net.wifi.WifiManager
 import android.os.Bundle
@@ -130,6 +133,31 @@ class MainActivity : FlutterActivity() {
         // Everything Flutter paints outside the video window is opaque, so a
         // black window shows through only in the session's video hole.
         window?.setBackgroundDrawable(ColorDrawable(Color.BLACK))
+        // The screen stays on while the app is visible. Android drops this by
+        // itself in the background, so it needs no release.
+        window?.addFlags(android.view.WindowManager.LayoutParams.FLAG_KEEP_SCREEN_ON)
+        runCatching {
+            (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager)
+                .registerDefaultNetworkCallback(networkCallback)
+        }
+    }
+
+    /**
+     * Reports the network Android currently prefers. When it moves (Wi-Fi to
+     * 5G), the session redials at once instead of waiting for silence.
+     */
+    private val networkCallback = object : ConnectivityManager.NetworkCallback() {
+        private var last: Pair<Network, Boolean>? = null
+
+        // Also called right after a new default network appears.
+        override fun onCapabilitiesChanged(network: Network, caps: NetworkCapabilities) {
+            val now = network to caps.hasTransport(NetworkCapabilities.TRANSPORT_CELLULAR)
+            val before = last
+            if (now == before) return
+            last = now
+            // On its own thread: a missing native library must not end the app.
+            runCatching { VideoBridge.nativeSetNetwork(now.second, before != null) }
+        }
     }
 
     override fun configureFlutterEngine(flutterEngine: FlutterEngine) {
@@ -978,6 +1006,10 @@ class MainActivity : FlutterActivity() {
     }
 
     override fun onDestroy() {
+        runCatching {
+            (getSystemService(CONNECTIVITY_SERVICE) as ConnectivityManager)
+                .unregisterNetworkCallback(networkCallback)
+        }
         holdLowLatencyWifi(false)
         stopMic()
         stop()

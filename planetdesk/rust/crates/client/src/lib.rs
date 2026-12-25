@@ -192,6 +192,44 @@ pub fn relay_address() -> Option<String> {
     planetdesk_core::relay::configured_address()
 }
 
+/// Bumped when the system moves to another network (Wi-Fi to 5G and back).
+static NETWORK_GENERATION: std::sync::atomic::AtomicU64 = std::sync::atomic::AtomicU64::new(0);
+/// The current network is mobile data, where the PC's LAN address is useless.
+static ON_CELLULAR: std::sync::atomic::AtomicBool = std::sync::atomic::AtomicBool::new(false);
+
+pub(crate) fn network_generation() -> u64 {
+    NETWORK_GENERATION.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+pub(crate) fn on_cellular() -> bool {
+    ON_CELLULAR.load(std::sync::atomic::Ordering::Relaxed)
+}
+
+/// JNI entry point: `net.planetdesk.planetdesk.VideoBridge.nativeSetNetwork`.
+/// `changed` is 0 for the first report, which only tells the network type.
+#[cfg(target_os = "android")]
+#[no_mangle]
+pub extern "C" fn Java_net_planetdesk_planetdesk_VideoBridge_nativeSetNetwork(
+    _env: *mut std::ffi::c_void,
+    _class: *mut std::ffi::c_void,
+    cellular: u8,
+    changed: u8,
+) {
+    use std::sync::atomic::Ordering;
+    ON_CELLULAR.store(cellular != 0, Ordering::Relaxed);
+    if changed != 0 {
+        NETWORK_GENERATION.fetch_add(1, Ordering::Relaxed);
+        android_log::note("network changed, checking the session link");
+    }
+}
+
+/// Resolves once the network is no longer the one `generation` was read on.
+async fn network_change(generation: u64) {
+    while network_generation() == generation {
+        tokio::time::sleep(std::time::Duration::from_millis(50)).await;
+    }
+}
+
 /// How long a session that was streaming keeps retrying after the link drops.
 const RECONNECT_WINDOW: std::time::Duration = std::time::Duration::from_secs(120);
 
@@ -577,6 +615,8 @@ impl Client {
                             s.stats.last_pong = None;
                         }
                         let creds = with_fresh_token(remote.clone());
+                        let network = network_generation();
+                        let mut network_moved = false;
                         let result = rt.block_on(async {
                             let attempt = connect::run(
                                 addr.clone(),
@@ -592,6 +632,15 @@ impl Client {
                             loop {
                                 tokio::select! {
                                     result = &mut attempt => break result,
+                                    // Sockets opened on the old network are
+                                    // dead ends: dial again on the new one. An
+                                    // open session checks its link by itself.
+                                    _ = network_change(network), if !network_moved => {
+                                        network_moved = true;
+                                        if crate::lock_shared(&shared).stats.transport.is_empty() {
+                                            break Err(anyhow::anyhow!("network changed"));
+                                        }
+                                    }
                                     _ = tokio::time::sleep_until(deadline) => {
                                         let opened = {
                                             let s = crate::lock_shared(&shared);
@@ -642,6 +691,11 @@ impl Client {
                             plan.lost_since = Some(now);
                             plan.attempt = 0;
                         }
+                        if text == "network changed" && !s.replaced && !s.updating {
+                            // Says nothing about the PC, even on a first dial.
+                            plan.give_up = false;
+                            plan.attempt = 0;
+                        }
                         lost_since = plan.lost_since;
                         attempt = plan.attempt;
                         if plan.give_up {
@@ -651,13 +705,22 @@ impl Client {
                         // Not an error yet: the UI keeps showing "connecting".
                         s.error = None;
                         drop(s);
-                        let wait = if handed_over {
+                        let wait = if handed_over || was_up || text == "network changed" {
                             std::time::Duration::from_millis(150)
                         } else {
                             retry_delay(attempt)
                         };
                         attempt += 1;
-                        std::thread::sleep(wait);
+                        // A new network ends the pause: that is what the retry
+                        // was waiting for.
+                        let network = network_generation();
+                        let until = std::time::Instant::now() + wait;
+                        while std::time::Instant::now() < until
+                            && network_generation() == network
+                            && !stop.load(std::sync::atomic::Ordering::Relaxed)
+                        {
+                            std::thread::sleep(std::time::Duration::from_millis(25));
+                        }
                         if stop.load(std::sync::atomic::Ordering::Relaxed) {
                             break;
                         }

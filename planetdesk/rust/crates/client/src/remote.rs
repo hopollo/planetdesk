@@ -366,6 +366,9 @@ impl Peer {
                     warn!("WebRTC ICE gathering still running; publishing gathered candidates");
                 }
             }
+            // The public address is the last candidate worth having (IPv4 only,
+            // no TURN), so do not wait for dead interfaces after it.
+            _ = public_candidate(&self.connection) => {}
             _ = wait_stop(stop) => bail!("cancelled"),
         }
         info!(ms = gather_started.elapsed().as_millis() as u64, "ICE gathering for the offer");
@@ -427,6 +430,18 @@ async fn recv_until(
     tokio::select! {
         reply = tokio::time::timeout(remaining, conn.recv()) => Some(reply),
         _ = wait_stop(stop) => None,
+    }
+}
+
+/// Resolves once the local description carries a STUN (public) address.
+async fn public_candidate(connection: &Arc<dyn PeerConnection>) {
+    loop {
+        tokio::time::sleep(Duration::from_millis(50)).await;
+        if let Some(local) = connection.local_description().await {
+            if local.sdp.contains("typ srflx") {
+                return;
+            }
+        }
     }
 }
 

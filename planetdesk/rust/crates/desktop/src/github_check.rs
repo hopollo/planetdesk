@@ -2,7 +2,7 @@
 //! when it is newer than this build, downloads `PlanetDesk-Setup.exe`, checks
 //! it against the SHA-256 GitHub publishes and runs it (UAC consent, the
 //! installer is per-machine). The installer replaces both this app and the
-//! host service, then relaunches the app.
+//! host service, then restarts the app in the tray.
 
 use planetdesk_core::github;
 use planetdesk_core::update as shared_paths;
@@ -53,6 +53,6 @@ fn run(current: &str) -> Result<Option<String>, String> {
         let _ = std::fs::remove_file(&target);
         return Err("the downloaded installer does not match GitHub's hash".into());
     }
-    crate::update::launch_installer(&target, true)?;
+    crate::update::launch_installer(&target, false)?;
     Ok(Some(release.version))
 }

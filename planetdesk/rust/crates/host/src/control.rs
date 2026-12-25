@@ -107,7 +107,10 @@ fn status() -> Status {
     let assist = crate::assist::snapshot();
     let settings = crate::settings::snapshot();
     let update = crate::github_update::snapshot();
+    let (controller, controller_session) = crate::multi::hub().controller().unwrap_or_default();
     Status {
+        controller,
+        controller_session,
         device_id: crate::assist::format_id(&crate::assist::id()),
         host_name: crate::hostname(),
         address: planetdesk_core::discovery::primary_address(crate::server::DEFAULT_PORT),

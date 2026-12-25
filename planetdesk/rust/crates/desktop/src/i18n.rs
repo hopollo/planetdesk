@@ -85,6 +85,9 @@ pub enum Key {
     Updating,
     UpdatingRemote,
     UpdatingLocal,
+    UpdatedTitle,
+    ControlledTitle,
+    ControlledBy,
     UpdatedTo,
     UpdateTimeout,
     UpdateRetry,
@@ -273,6 +276,9 @@ fn english(key: Key) -> &'static str {
         Key::UpdateLater => "Later",
         Key::Updating => "Updating…",
         Key::UpdatingRemote => "Updating the remote PC. Reconnecting automatically…",
+        Key::UpdatedTitle => "PlanetDesk was updated",
+        Key::ControlledTitle => "Remote control started",
+        Key::ControlledBy => "{} is now controlling",
         Key::UpdatingLocal => "Installing the update on this PC. PlanetDesk will reopen…",
         Key::UpdatedTo => "Update complete",
         Key::UpdateTimeout => {
@@ -459,6 +465,9 @@ fn french(key: Key) -> &'static str {
         Key::UpdatingRemote => {
             "Mise à jour du PC distant. Reconnexion automatique…"
         }
+        Key::UpdatedTitle => "PlanetDesk a été mis à jour",
+        Key::ControlledTitle => "Contrôle à distance démarré",
+        Key::ControlledBy => "{} a pris le contrôle",
         Key::UpdatingLocal => {
             "Installation de la mise à jour sur ce PC. PlanetDesk va se rouvrir…"
         }

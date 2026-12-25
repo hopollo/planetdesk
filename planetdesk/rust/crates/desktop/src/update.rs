@@ -326,8 +326,9 @@ fn run_host(
 }
 
 /// Starts a setup program through the shell, with the Inno switches that make
-/// a silent update possible. `relaunch` asks the installer to start the app
-/// again when it is done (the installer only reads it in silent mode).
+/// a silent update possible. `relaunch` asks the installer to reopen the
+/// window when it is done, for an update the user started from that window.
+/// Without it the app comes back in the tray with a short message.
 ///
 /// The shell "runas" verb is what puts the UAC consent in front of the user:
 /// the installer is per-machine, so a plain `Command::new` would fail with

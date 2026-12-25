@@ -152,7 +152,7 @@ pub struct PlanetDeskApp {
 }
 
 impl PlanetDeskApp {
-    pub fn new(cc: &eframe::CreationContext<'_>, minimized: bool) -> Self {
+    pub fn new(cc: &eframe::CreationContext<'_>, minimized: bool, updated: bool) -> Self {
         apply_theme(&cc.egui_ctx);
         #[cfg(windows)]
         dark_title_bar(cc);
@@ -187,6 +187,12 @@ impl PlanetDeskApp {
         app.refresh_local();
         if !smoke && std::env::var_os("PLANETDESK_DESKTOP_NO_TRAY").is_none() {
             app.tray = Tray::start();
+            if let Some(tray) = app.tray.as_ref().filter(|_| updated) {
+                tray.notify_updated(app.lang);
+            }
+            if let Some(tray) = app.tray.as_ref() {
+                tray.watch_controller(app.lang);
+            }
             crate::mark_ready();
             tracing::info!(tray = app.tray.is_some(), "controller window created");
             autostart::ensure_default();

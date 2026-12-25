@@ -14,4 +14,8 @@ object VideoBridge {
 
     @JvmStatic
     external fun nativeSetSurface(surface: Surface?)
+
+    /** Tells the session which network is in use, and whether it just changed. */
+    @JvmStatic
+    external fun nativeSetNetwork(cellular: Boolean, changed: Boolean)
 }

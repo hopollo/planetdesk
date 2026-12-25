@@ -21,11 +21,12 @@ use eframe::egui;
 
 /// Opens the controller window.
 pub fn run() -> eframe::Result<()> {
-    run_with(false)
+    run_with(false, false)
 }
 
-/// Opens the controller window, optionally straight into the tray.
-pub fn run_with(minimized: bool) -> eframe::Result<()> {
+/// Opens the controller window, optionally straight into the tray. `updated`
+/// adds a tray message saying a new version was just installed.
+pub fn run_with(minimized: bool, updated: bool) -> eframe::Result<()> {
     // The controller usually runs without a console (Run key, Start menu), so
     // everything goes to %LOCALAPPDATA%\PlanetDesk\desktop.log as well.
     let filter = tracing_subscriber::EnvFilter::try_from_default_env()
@@ -53,6 +54,7 @@ pub fn run_with(minimized: bool) -> eframe::Result<()> {
     }));
     tracing::info!(
         minimized,
+        updated,
         version = env!("CARGO_PKG_VERSION"),
         "controller starting"
     );
@@ -91,7 +93,7 @@ pub fn run_with(minimized: bool) -> eframe::Result<()> {
         });
     }
 
-    let result = launch(renderer, minimized);
+    let result = launch(renderer, minimized, updated);
     let Err(error) = result else {
         return Ok(());
     };
@@ -131,7 +133,7 @@ fn relaunch(renderer: &str) -> bool {
     spawned.is_ok()
 }
 
-fn launch(renderer: eframe::Renderer, minimized: bool) -> eframe::Result<()> {
+fn launch(renderer: eframe::Renderer, minimized: bool, updated: bool) -> eframe::Result<()> {
     tracing::info!(?renderer, "opening the window");
     let options = eframe::NativeOptions {
         renderer,
@@ -153,7 +155,7 @@ fn launch(renderer: eframe::Renderer, minimized: bool) -> eframe::Result<()> {
     eframe::run_native(
         "PlanetDesk",
         options,
-        Box::new(move |cc| Ok(Box::new(app::PlanetDeskApp::new(cc, minimized)))),
+        Box::new(move |cc| Ok(Box::new(app::PlanetDeskApp::new(cc, minimized, updated)))),
     )
 }
 

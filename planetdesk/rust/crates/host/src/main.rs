@@ -3,6 +3,7 @@
 //! Usage:
 //!   planetdesk                      open the controller
 //!   planetdesk --minimized          start the controller in the tray
+//!   planetdesk --minimized --updated  same, plus an "updated" tray message
 //!   planetdesk --console            serve on :47820 without a controller
 //!   planetdesk --service-session    host body launched by the service
 //!   planetdesk --probe [secs]       capture+encode locally and print stats
@@ -80,11 +81,24 @@ fn main() -> Result<()> {
     // logs to a file.
     let service_session = args.iter().any(|a| a == "--service-session");
     // A plain launch is the controller. Benchmarks, probes and --console stay
-    // headless, so only an empty command line (or the Run key's --minimized)
-    // opens a window.
-    if !service_session && args.iter().all(|a| a == "--minimized") {
-        let minimized = args.iter().any(|a| a == "--minimized");
-        return planetdesk_desktop::run_with(minimized)
+    // headless, so only an empty command line (or the flags of the Run key and
+    // the installer) opens a window.
+    if let Some((minimized, updated)) = controller_flags(&args) {
+        // An update started by the service runs its installer as SYSTEM, which
+        // then starts this. Hand over to the signed-in user: the controller
+        // needs their profile, and must never be a SYSTEM window.
+        #[cfg(windows)]
+        if desktop::is_system() {
+            init_logging(true);
+            let exe = std::env::current_exe()?;
+            let args: Vec<&str> = args.iter().map(String::as_str).collect();
+            if let Err(e) = desktop::launch_as_console_user(&exe.display().to_string(), &args) {
+                // Nobody signed in: the Run key starts the tray at logon.
+                tracing::warn!(error = %e, "controller not started");
+            }
+            return Ok(());
+        }
+        return planetdesk_desktop::run_with(minimized, updated)
             .map_err(|e| anyhow::anyhow!("controller failed: {e}"));
     }
 
@@ -316,6 +330,45 @@ fn main() -> Result<()> {
     // The server thread runs until the process is killed.
     loop {
         std::thread::park();
+    }
+}
+
+/// `(minimized, updated)` when the command line asks for the controller, `None`
+/// for the service body, probes and benchmarks.
+fn controller_flags(args: &[String]) -> Option<(bool, bool)> {
+    let has = |flag: &str| args.iter().any(|a| a == flag);
+    args.iter()
+        .all(|a| a == "--minimized" || a == "--updated")
+        .then(|| (has("--minimized"), has("--updated")))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::controller_flags;
+
+    fn flags(args: &[&str]) -> Option<(bool, bool)> {
+        controller_flags(&args.iter().map(|a| a.to_string()).collect::<Vec<_>>())
+    }
+
+    #[test]
+    fn an_update_restart_stays_in_the_tray() {
+        assert_eq!(flags(&["--minimized", "--updated"]), Some((true, true)));
+        assert_eq!(flags(&["--minimized"]), Some((true, false)));
+        assert_eq!(flags(&[]), Some((false, false)));
+        assert_eq!(flags(&["--service-session"]), None);
+        assert_eq!(flags(&["--minimized", "--console"]), None);
+    }
+
+    /// Setup must never open the window on a PC that updates silently.
+    #[test]
+    fn silent_setup_only_starts_the_tray() {
+        let iss = include_str!("../../../../tools/installer/planetdesk.iss");
+        let postinstall = iss
+            .lines()
+            .find(|l| l.contains("Flags:") && l.contains("postinstall"))
+            .expect("postinstall entry");
+        assert!(postinstall.contains("skipifsilent"), "{postinstall}");
+        assert!(iss.contains(r#"Parameters: "--minimized --updated""#));
     }
 }
 

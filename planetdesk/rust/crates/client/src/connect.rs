@@ -239,6 +239,7 @@ pub async fn run(
     recording: crate::recording::RecorderHandle,
 ) -> Result<()> {
     let started = Instant::now();
+    let network = crate::network_generation();
     let (send, recv, transport, keepalive) = open_transport(&addr, remote, &stop).await?;
     tracing::info!(transport, ms = started.elapsed().as_millis() as u64, "session transport open");
     crate::lock_shared(&shared).stats.transport = transport.to_string();
@@ -251,10 +252,12 @@ pub async fn run(
         out,
         out_rx,
         recording,
+        network,
     )
     .await;
     if let Some(peer) = keepalive.peer {
-        let _ = peer.close().await;
+        // Bounded: a dead network must not delay the reconnect.
+        let _ = tokio::time::timeout(Duration::from_millis(500), peer.close()).await;
     }
     result
 }
@@ -288,12 +291,19 @@ async fn open_transport(
     let pin = pin.unwrap_or_default();
     let direct = try_direct(addr, &pin, stop);
     tokio::pin!(direct);
+    // On mobile data the PC's LAN address rarely answers (a hotspot is the
+    // exception), so both paths start together.
+    let head_start = if crate::on_cellular() {
+        Duration::ZERO
+    } else {
+        DIRECT_HEAD_START
+    };
     let direct_error = tokio::select! {
         result = &mut direct => match result {
             Ok((send, recv, endpoint)) => return Ok(lan(send, recv, endpoint)),
             Err(e) => Some(format!("{e:#}")),
         },
-        _ = tokio::time::sleep(DIRECT_HEAD_START) => None,
+        _ = tokio::time::sleep(head_start) => None,
     };
     if let Some(error) = direct_error {
         return open_cloud(remote, stop, error).await;
@@ -438,6 +448,7 @@ async fn run_stream(
     out: tokio::sync::mpsc::UnboundedSender<Vec<u8>>,
     out_rx: SharedOutbox,
     recording: crate::recording::RecorderHandle,
+    network: u64,
 ) -> Result<()> {
     // One task owns the send stream: control traffic, capture commands and user
     // input all arrive on this channel, so no caller has to wait on the link.
@@ -563,10 +574,13 @@ async fn run_stream(
                 // Surface. Falls back to software if the codec
                 // cannot be created.
                 #[cfg(target_os = "android")]
-                if let Some(window) = crate::mediacodec::current_surface() {
-                    if hw_decode_loop(window, &frame_rx, &shared, &decoded, &need_refresh, &gap) {
-                        return;
-                    }
+                // A link that reconnects while the app is hidden has no Surface
+                // yet, but it will get one: only an app that never provided one
+                // goes straight to software.
+                if crate::mediacodec::surface_generation() != 0
+                    && hw_decode_loop(&frame_rx, &shared, &decoded, &need_refresh, &gap)
+                {
+                    return;
                 }
                 crate::lock_shared(&shared).decoder = "openh264".into();
                 let mut decoder = match new_decoder(&shared) {
@@ -647,6 +661,11 @@ async fn run_stream(
         if stop.load(Ordering::Relaxed) {
             return Ok(());
         }
+        // The old network may trickle on for a while before Android cuts it,
+        // but this link is bound to it: move now, with one short interruption.
+        if crate::network_generation() != network {
+            bail!("network changed");
+        }
         if last_ping.elapsed() > Duration::from_millis(1000) {
             last_ping = Instant::now();
             let ping = Envelope {
@@ -682,7 +701,7 @@ async fn run_stream(
             // The host answers a ping every second. Silence this long means the
             // network changed under us: give up on this link so the caller
             // reconnects instead of freezing on a dead socket.
-            Err(_) if last_rx.elapsed() > LINK_LOST_AFTER => bail!("link lost"),
+            Err(_) if last_rx.elapsed() > link_lost_after(total_frames) => bail!("link lost"),
             Err(_) => continue,
         };
         buf.extend_from_slice(&chunk[..n]);
@@ -1073,8 +1092,11 @@ async fn run_stream(
 pub type SharedOutbox =
     Arc<tokio::sync::Mutex<tokio::sync::mpsc::UnboundedReceiver<Vec<u8>>>>;
 
-/// No bytes from the host for this long means the link is dead.
-const LINK_LOST_AFTER: Duration = Duration::from_secs(8);
+/// No bytes from the host for this long means the link is dead. Before the
+/// first picture the host may be busy starting its capture, so it gets longer.
+fn link_lost_after(frames: u64) -> Duration {
+    Duration::from_secs(if frames == 0 { 8 } else { 4 })
+}
 
 struct AbortOnDrop(tokio::task::JoinHandle<()>);
 
@@ -1139,7 +1161,6 @@ impl Drop for AbortOnDrop {
 /// created at all, so the caller can fall back to software.
 #[cfg(target_os = "android")]
 fn hw_decode_loop(
-    window: crate::mediacodec::NativeWindow,
     frame_rx: &std::sync::mpsc::Receiver<(bytes::BytesMut, u64, Instant, u64, u64)>,
     shared: &SharedHandle,
     decoded: &Arc<std::sync::atomic::AtomicU64>,
@@ -1152,6 +1173,8 @@ fn hw_decode_loop(
     let mut created_once = false;
     let mut fails = 0u32;
     let mut asked = false;
+    let mut asked_at = Instant::now();
+    let (mut generation, mut window) = crate::mediacodec::current_surface();
     let mut dec_codec = String::new();
     // Capture the current decoder was built for: epoch, picture size.
     let mut dec_epoch = 0u64;
@@ -1166,7 +1189,44 @@ fn hw_decode_loop(
     // or two per second and vendor decoders hold some back, so time alone
     // would rebuild a healthy decoder forever and leave the screen black.
     let mut fed_since_progress = 0u32;
-    while let Ok((body, _seq, recv_at, recv_us, epoch)) = frame_rx.recv() {
+    loop {
+        // Wake up without frames too: a still desktop sends none, and the new
+        // Surface must still get its picture.
+        let received = frame_rx.recv_timeout(Duration::from_millis(100));
+        if crate::mediacodec::surface_generation() != generation {
+            // The app left the screen or came back. The decoder is bound to the
+            // old Surface, so rebuild it from an IDR on the new one.
+            decoder = None;
+            (generation, window) = crate::mediacodec::current_surface();
+            fails = 0;
+            asked = window.is_some();
+            if asked {
+                asked_at = Instant::now();
+                need_refresh.store(true, Ordering::Relaxed);
+            }
+            crate::android_log::note(if asked {
+                "video surface is back, rebuilding the decoder"
+            } else {
+                "video surface is gone, waiting for the next one"
+            });
+        }
+        // An IDR request can be lost to a full queue or a failed decoder, and
+        // nothing shows until one arrives, so keep asking.
+        if window.is_some() && decoder.is_none() && asked_at.elapsed() > Duration::from_secs(1) {
+            asked_at = Instant::now();
+            need_refresh.store(true, Ordering::Relaxed);
+        }
+        let (body, _seq, recv_at, recv_us, epoch) = match received {
+            Ok(frame) => frame,
+            Err(std::sync::mpsc::RecvTimeoutError::Timeout) => continue,
+            Err(std::sync::mpsc::RecvTimeoutError::Disconnected) => break,
+        };
+        let Some(target) = window.as_ref() else {
+            // Hidden: nothing to draw on. Still count the frame, because the
+            // reconnect logic reads it as proof that this link worked.
+            decoded.fetch_add(1, Ordering::Relaxed);
+            continue;
+        };
         let Ok((key, host_send_us, data)) = decode_video_with_ts(&body) else {
             continue;
         };
@@ -1253,7 +1313,7 @@ fn hw_decode_loop(
                 }
             };
             match HwDecoder::new(
-                window.clone(),
+                target.clone(),
                 w,
                 h,
                 &codec,
@@ -1277,6 +1337,10 @@ fn hw_decode_loop(
                 }
                 Err(e) => {
                     tracing::warn!("mediacodec unavailable: {e:#}");
+                    // The Surface went away during setup: not the codec's fault.
+                    if crate::mediacodec::surface_generation() != generation {
+                        continue;
+                    }
                     if !created_once {
                         if codec == "hevc" {
                             // The software path is H.264 only, so trying it

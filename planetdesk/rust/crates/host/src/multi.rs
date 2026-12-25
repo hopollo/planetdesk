@@ -44,6 +44,8 @@ pub enum RequestOutcome {
 
 struct ControllerSlot {
     token: u64,
+    name: String,
+    session_id: String,
     tx: mpsc::UnboundedSender<BytesMut>,
     kick: Arc<Notify>,
 }
@@ -131,6 +133,8 @@ impl Hub {
             g.next_id += 1;
             g.controller = Some(ControllerSlot {
                 token,
+                name: planetdesk_core::relay::clean_device_name(name),
+                session_id: session_id.to_string(),
                 tx: controller_tx,
                 kick: controller_kick,
             });
@@ -143,10 +147,11 @@ impl Hub {
             };
         }
 
-        let controller_active = g
-            .controller
-            .as_ref()
-            .is_some_and(|c| !c.tx.is_closed());
+        // The controller coming back after a network change: its old link can
+        // look alive here for many seconds, and must not demote it to viewer.
+        let controller_active = g.controller.as_ref().is_some_and(|c| {
+            !c.tx.is_closed() && (session_id.is_empty() || c.session_id != session_id)
+        });
         if multi_viewer && controller_active {
             let id = g.next_id;
             g.next_id += 1;
@@ -177,6 +182,8 @@ impl Hub {
         g.next_id += 1;
         g.controller = Some(ControllerSlot {
             token,
+            name: planetdesk_core::relay::clean_device_name(name),
+            session_id: session_id.to_string(),
             tx: controller_tx,
             kick: controller_kick,
         });
@@ -196,6 +203,15 @@ impl Hub {
             token,
             reattached: false,
         }
+    }
+
+    /// Name and token of the device in control, for the tray message.
+    pub fn controller(&self) -> Option<(String, u64)> {
+        self.lock()
+            .controller
+            .as_ref()
+            .filter(|c| !c.tx.is_closed())
+            .map(|c| (c.name.clone(), c.token))
     }
 
     pub fn leave_controller(&self, token: u64) -> bool {
@@ -516,8 +532,31 @@ mod tests {
             panic!("reconnecting viewer must become controller");
         };
         assert!(reattached);
+        assert_eq!(hub.controller(), Some(("Laptop".to_string(), new_token)));
         assert_ne!(new_token, old_token);
         assert!(hub.controller_exists());
+    }
+
+    #[tokio::test]
+    async fn a_controller_reconnecting_over_its_dead_link_keeps_control() {
+        let hub = Hub::new();
+        let (ctx, _crx, vtx, _vrx, old_kick) = channels();
+        let Admission::Controller { token: old_token, .. } =
+            hub.admit("Phone", "phone-session", true, ctx, old_kick.clone(), vtx)
+        else {
+            panic!("controller expected");
+        };
+        let (ctx2, _crx2, vtx2, _vrx2, kick2) = channels();
+        let Admission::Controller { token, .. } =
+            hub.admit("Phone", "phone-session", true, ctx2, kick2, vtx2)
+        else {
+            panic!("the same session must stay in control");
+        };
+        assert!(tokio::time::timeout(Duration::from_millis(100), old_kick.notified())
+            .await
+            .is_ok());
+        assert!(!hub.leave_controller(old_token));
+        assert_eq!(hub.controller(), Some(("Phone".to_string(), token)));
     }
 
     #[tokio::test]
