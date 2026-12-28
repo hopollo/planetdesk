@@ -32,7 +32,7 @@ pub mod ffi;
 #[cfg(target_os = "android")]
 pub mod mediacodec;
 
-pub use connect::{DisplayRow, SessionStats};
+pub use connect::{DisplayRow, SessionStats, WindowRow};
 
 /// Win and Alt+Tab capture for the desktop controller.
 ///
@@ -333,6 +333,17 @@ fn plan_retry(
         attempt,
         give_up,
     }
+}
+
+/// True when the loop gave up only because the outage outlasted
+/// [`RECONNECT_WINDOW`]: another network may still bring the session back.
+fn outlasted_window(
+    lost_since: Option<std::time::Instant>,
+    error: &str,
+    replaced: bool,
+    updating: bool,
+) -> bool {
+    lost_since.is_some() && is_retryable(error) && !replaced && !updating
 }
 
 /// Reconnect attempts reuse the credentials captured at session start, except
@@ -699,8 +710,29 @@ impl Client {
                         lost_since = plan.lost_since;
                         attempt = plan.attempt;
                         if plan.give_up {
+                            let wait_for_network =
+                                outlasted_window(lost_since, &text, s.replaced, s.updating);
                             s.error = Some(text);
-                            break;
+                            if !wait_for_network {
+                                break;
+                            }
+                            drop(s);
+                            // The PC was fine before the outage: show the
+                            // failure, and dial again once the device moves to
+                            // another network. `network` was read before the
+                            // failed attempt, so a change during it counts.
+                            while network_generation() == network
+                                && !stop.load(std::sync::atomic::Ordering::Relaxed)
+                            {
+                                std::thread::sleep(std::time::Duration::from_millis(100));
+                            }
+                            if stop.load(std::sync::atomic::Ordering::Relaxed) {
+                                break;
+                            }
+                            crate::lock_shared(&shared).error = None;
+                            lost_since = Some(std::time::Instant::now());
+                            attempt = 0;
+                            continue;
                         }
                         // Not an error yet: the UI keeps showing "connecting".
                         s.error = None;
@@ -741,38 +773,61 @@ impl Client {
 
     /// Switches the streamed monitor, keeping fps/bitrate.
     pub fn select_display(&self, index: u32) -> bool {
-        use planetdesk_protocol::{v1, Envelope};
-        let (fps, kbps, codec) = {
+        let request = {
             let mut s = crate::lock_shared(&self.shared);
             s.stats.display_index = index;
-            if s.stats.req_fps == 0 {
-                s.stats.req_fps = 60;
-            }
-            if s.stats.req_kbps == 0 {
-                s.stats.req_kbps = 8_100;
-            }
-            if s.stats.req_codec.is_empty() {
-                s.stats.req_codec = "h264".into();
-            }
-            (s.stats.req_fps, s.stats.req_kbps, s.stats.req_codec.clone())
+            // Choosing a display leaves any window.
+            s.stats.choose_window(0);
+            Self::capture_request(&mut s.stats, index)
         };
+        self.send(request)
+    }
+
+    /// Streams one host window, or with 0 the current display again.
+    pub fn select_window(&self, id: u32) -> bool {
+        let request = {
+            let mut s = crate::lock_shared(&self.shared);
+            if s.view_only || s.handed_over || !s.stats.choose_window(id) {
+                return false;
+            }
+            let index = s.stats.display_index;
+            Self::capture_request(&mut s.stats, index)
+        };
+        self.send(request)
+    }
+
+    /// Asks for the host's windows; the reply lands in `stats.windows`.
+    pub fn list_windows(&self) -> bool {
+        use planetdesk_protocol::{v1, Envelope};
+        // Older hosts do not know the message.
+        if !crate::lock_shared(&self.shared).stats.window_supported {
+            return false;
+        }
         self.send(Envelope {
             seq: 0,
-            body: Some(planetdesk_protocol::v1::envelope::Body::CaptureSelect(
-                v1::CaptureSelect {
-                    display_index: index,
-                    width: 0,
-                    height: 0,
-                    fps,
-                    bitrate_kbps: kbps,
-                    codec,
-                    chroma: 0,
-                    hdr: false,
-                    window_id: 0,
-                    local_cursor: crate::local_cursor(),
-                },
+            body: Some(v1::envelope::Body::WindowListRequest(
+                v1::WindowListRequest {},
             )),
         })
+    }
+
+    fn capture_request(stats: &mut SessionStats, index: u32) -> planetdesk_protocol::Envelope {
+        use planetdesk_protocol::{v1, Envelope};
+        if stats.req_fps == 0 {
+            stats.req_fps = 60;
+        }
+        if stats.req_kbps == 0 {
+            stats.req_kbps = 8_100;
+        }
+        if stats.req_codec.is_empty() {
+            stats.req_codec = "h264".into();
+        }
+        Envelope {
+            seq: 0,
+            body: Some(v1::envelope::Body::CaptureSelect(
+                stats.capture_select(index),
+            )),
+        }
     }
 
     /// Asks the host to create (or remove) a virtual monitor at the given mode.
@@ -787,6 +842,10 @@ impl Client {
         refresh_hz: u32,
     ) -> bool {
         use planetdesk_protocol::{v1, Envelope};
+        if enabled {
+            // The virtual monitor is a display choice, so the window goes.
+            crate::lock_shared(&self.shared).stats.choose_window(0);
+        }
         self.send(Envelope {
             seq: 0,
             body: Some(planetdesk_protocol::v1::envelope::Body::VirtualDisplay(
@@ -1661,6 +1720,17 @@ mod error_text_tests {
         let late = lost + RECONNECT_WINDOW + std::time::Duration::from_secs(1);
         let done = plan_retry(false, Some(lost), 9, late, "timed out", false, false);
         assert!(done.give_up);
+    }
+
+    #[test]
+    fn only_a_long_outage_waits_for_another_network() {
+        let lost = Some(std::time::Instant::now());
+        assert!(outlasted_window(lost, "timed out", false, false));
+        // Never streamed, refused, taken over or updating: stop for good.
+        assert!(!outlasted_window(None, "timed out", false, false));
+        assert!(!outlasted_window(lost, "password required", false, false));
+        assert!(!outlasted_window(lost, "timed out", true, false));
+        assert!(!outlasted_window(lost, "timed out", false, true));
     }
 
     #[test]

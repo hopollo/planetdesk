@@ -575,6 +575,98 @@ pub extern "C" fn pd_file_listing(client: *mut Client, buf: *mut c_char, cap: us
     text.len() as i32
 }
 
+/// The host's windows as a JSON array, front to back.
+fn windows_json(windows: &[crate::WindowRow]) -> String {
+    let rows: Vec<String> = windows
+        .iter()
+        .map(|w| {
+            format!(
+                "{{\"id\":{},\"title\":{},\"app\":{},\"width\":{},\"height\":{},\"minimized\":{}}}",
+                w.id,
+                json_string(&w.title),
+                json_string(&w.app),
+                w.width,
+                w.height,
+                w.minimized
+            )
+        })
+        .collect();
+    format!("[{}]", rows.join(","))
+}
+
+/// Asks the host for its windows. `stats.window_lists` counts the replies.
+#[no_mangle]
+pub extern "C" fn pd_list_windows(client: *mut Client) -> i32 {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return -1;
+    };
+    i32::from(client.list_windows())
+}
+
+/// Streams the window `id` from the list; 0 goes back to the whole screen.
+#[no_mangle]
+pub extern "C" fn pd_select_window(client: *mut Client, id: u32) -> i32 {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return -1;
+    };
+    i32::from(client.select_window(id))
+}
+
+/// Bytes the newest window list needs, including the terminator.
+#[no_mangle]
+pub extern "C" fn pd_window_list_len(client: *mut Client) -> i32 {
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return 0;
+    };
+    let shared = client.shared();
+    let guard = crate::lock_shared(&shared);
+    windows_json(&guard.stats.windows).len() as i32 + 1
+}
+
+/// Copies the window list JSON into `buf`; returns its length, -1 on bad
+/// arguments, or minus the needed size when `cap` is too small.
+#[no_mangle]
+pub extern "C" fn pd_window_list(client: *mut Client, buf: *mut c_char, cap: usize) -> i32 {
+    if buf.is_null() {
+        return -1;
+    }
+    let Some(client) = (unsafe { client.as_ref() }) else {
+        return -1;
+    };
+    let shared = client.shared();
+    let text = windows_json(&crate::lock_shared(&shared).stats.windows);
+    if text.len() + 1 > cap {
+        return -(text.len() as i32 + 1);
+    }
+    unsafe {
+        std::ptr::copy_nonoverlapping(text.as_ptr(), buf as *mut u8, text.len());
+        *buf.add(text.len()) = 0;
+    }
+    text.len() as i32
+}
+
+#[cfg(test)]
+mod window_json_tests {
+    use super::*;
+
+    #[test]
+    fn titles_are_escaped() {
+        let json = windows_json(&[crate::WindowRow {
+            id: 3,
+            title: "a \"b\" \\ c".into(),
+            app: "notepad".into(),
+            width: 800,
+            height: 600,
+            minimized: true,
+        }]);
+        let value: serde_json::Value = serde_json::from_str(&json).unwrap();
+        assert_eq!(value[0]["title"], "a \"b\" \\ c");
+        assert_eq!(value[0]["id"], 3);
+        assert_eq!(value[0]["minimized"], true);
+        assert_eq!(windows_json(&[]), "[]");
+    }
+}
+
 /// Writes a JSON status blob into `buf`; returns its length or -1.
 #[no_mangle]
 pub extern "C" fn pd_status(client: *mut Client, buf: *mut c_char, cap: usize) -> i32 {
@@ -603,7 +695,7 @@ pub extern "C" fn pd_status(client: *mut Client, buf: *mut c_char, cap: usize) -
         })
         .collect();
     let json = format!(
-        "{{\"connected\":{},\"transport\":{},\"schedule_active\":{},\"schedule_deadline_unix_s\":{},\"schedule_action\":{},\"mic_supported\":{},\"mic_ready\":{},\"mic_error\":{},\"fps\":{:.1},\"kbps\":{},\"rtt_ms\":{:.2},\"frames\":{},\"width\":{},\"height\":{},\"display_index\":{},\"displays\":[{}],\"virtual_active\":{},\"virtual_supported\":{},\"virtual_error\":{},\"cursor_x\":{:.4},\"cursor_y\":{:.4},\"caps_lock\":{},\"num_lock\":{},\"scroll_lock\":{},\"clipboard_rev\":{},\"clipboard\":{},\"clipboard_image_rev\":{},\"clipboard_image_len\":{},\"clipboard_files_rev\":{},\"audio_rate\":{},\"audio_channels\":{},\"audio_chunks\":{},\"audio_rms\":{:.0},\"file_list\":{},\"file_chunk\":{},\"file_written\":{},\"file_lists\":{},\"file_rx\":{},\"file_tx\":{},\"file_chunks\":{},\"file_writes\":{},\"decoder\":{},\"hw_decode\":{},\"video_w\":{},\"video_h\":{},\"dropped\":{},\"recording\":{},\"recording_path\":{},\"recording_error\":{},\"recording_secs\":{:.1},\"error\":{},\"view_only\":{},\"handed_over\":{},\"control_pending\":{},\"control_request_id\":{},\"control_request\":{},\"control_message\":{}}}",
+        "{{\"connected\":{},\"transport\":{},\"schedule_active\":{},\"schedule_deadline_unix_s\":{},\"schedule_action\":{},\"mic_supported\":{},\"mic_ready\":{},\"mic_error\":{},\"fps\":{:.1},\"kbps\":{},\"rtt_ms\":{:.2},\"frames\":{},\"width\":{},\"height\":{},\"display_index\":{},\"displays\":[{}],\"virtual_active\":{},\"virtual_supported\":{},\"virtual_error\":{},\"cursor_x\":{:.4},\"cursor_y\":{:.4},\"caps_lock\":{},\"num_lock\":{},\"scroll_lock\":{},\"clipboard_rev\":{},\"clipboard\":{},\"clipboard_image_rev\":{},\"clipboard_image_len\":{},\"clipboard_files_rev\":{},\"audio_rate\":{},\"audio_channels\":{},\"audio_chunks\":{},\"audio_rms\":{:.0},\"file_list\":{},\"file_chunk\":{},\"file_written\":{},\"file_lists\":{},\"file_rx\":{},\"file_tx\":{},\"file_chunks\":{},\"file_writes\":{},\"decoder\":{},\"hw_decode\":{},\"video_w\":{},\"video_h\":{},\"dropped\":{},\"recording\":{},\"recording_path\":{},\"recording_error\":{},\"recording_secs\":{:.1},\"error\":{},\"view_only\":{},\"handed_over\":{},\"control_pending\":{},\"control_request_id\":{},\"control_request\":{},\"control_message\":{},\"window_supported\":{},\"window_id\":{},\"window_selected\":{},\"window_status\":{},\"window_status_rev\":{},\"window_lists\":{}}}",
         guard.connected,
         json_string(&guard.stats.transport),
         guard.stats.schedule_active,
@@ -700,7 +792,13 @@ pub extern "C" fn pd_status(client: *mut Client, buf: *mut c_char, cap: usize) -
         guard.control_pending,
         guard.control_request_id,
         json_string(&guard.control_request),
-        json_string(&guard.control_message)
+        json_string(&guard.control_message),
+        guard.stats.window_supported,
+        guard.stats.window_id,
+        guard.stats.req_window_id,
+        json_string(&guard.stats.window_status),
+        guard.stats.window_status_rev,
+        guard.stats.window_lists
     );
     let bytes = json.as_bytes();
     if bytes.len() + 1 > cap {

@@ -18,6 +18,8 @@ message Envelope {
     CaptureSelect capture_select = 21;
     CaptureUpdate capture_update = 22;
     CaptureState capture_state = 23;
+    WindowListRequest window_list_request = 24;
+    WindowList window_list = 25;
 
     InputTouch input_touch = 30;
     InputPointer input_pointer = 31;
@@ -290,7 +292,27 @@ message CaptureState {
   bool virtual_display_active = 8;
   bool virtual_display_supported = 9;
   string virtual_display_error = 10;
+  // Window being streamed, 0 for a whole display.
+  uint32 window_id = 11;
+  // Why a window stream ended or is paused: "closed", "minimized", "secure"
+  // or "failed". Empty when nothing is wrong.
+  string window_status = 12;
 }
+
+// Controller -> host. Only sent to hosts with the `window_capture` feature.
+message WindowListRequest {}
+
+message WindowInfo {
+  uint32 id = 1; // passed back as CaptureSelect.window_id
+  string title = 2;
+  string app = 3; // program name without .exe
+  uint32 width = 4;
+  uint32 height = 5;
+  bool minimized = 6;
+}
+
+// Host -> controller. Front to back.
+message WindowList { repeated WindowInfo windows = 1; }
 
 // ---- input ----
 

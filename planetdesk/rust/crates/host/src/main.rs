@@ -28,6 +28,8 @@ mod audio;
 mod capture;
 #[cfg(windows)]
 mod capture_dxgi;
+#[cfg(windows)]
+mod capture_window;
 mod clipboard;
 mod cloud;
 mod control;
@@ -60,6 +62,10 @@ mod update;
 mod virtual_display;
 mod webrtc_signaling;
 mod webtransport;
+#[cfg(windows)]
+mod window_helper;
+#[cfg(all(test, windows))]
+mod window_live;
 mod wol;
 
 fn main() -> Result<()> {
@@ -75,6 +81,13 @@ fn main() -> Result<()> {
     }
     if args.iter().any(|a| a == "--service") {
         return service::run();
+    }
+
+    // The capture helper of a host running as SYSTEM.
+    #[cfg(windows)]
+    if args.iter().any(|a| a == window_helper::FLAG) {
+        window_helper::run(&args);
+        return Ok(());
     }
 
     // The service launches this copy with the logged-on user's token: no window,
@@ -139,6 +152,26 @@ fn main() -> Result<()> {
                 d.width,
                 d.height
             );
+        }
+        return Ok(());
+    }
+
+    // `--window-probe [id] [secs] [--out file]`: the report goes to a file too,
+    // because a release build has no console.
+    #[cfg(windows)]
+    if args.iter().any(|a| a == "--window-probe") {
+        let mut nums = args.iter().filter_map(|a| a.parse::<u32>().ok());
+        let (id, secs) = (nums.next(), nums.next().unwrap_or(3));
+        let base = args
+            .iter()
+            .position(|a| a == "--out")
+            .and_then(|at| args.get(at + 1));
+        let png = base.map(|b| format!("{b}.png"));
+        let report = capture_window::probe(id, secs as u64, png.as_deref())
+            .unwrap_or_else(|e| format!("failed: {e:#}\n"));
+        print!("{report}");
+        if let Some(base) = base {
+            std::fs::write(format!("{base}.txt"), &report)?;
         }
         return Ok(());
     }

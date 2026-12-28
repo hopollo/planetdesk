@@ -65,6 +65,25 @@ mod imp {
         Some(String::from_utf16_lossy(&buffer[..len]))
     }
 
+    /// True on the lock screen, at logon and at a UAC prompt. A normal user
+    /// process cannot open that desktop at all, which means the same thing.
+    pub fn on_secure_desktop() -> bool {
+        let Ok(desktop) = (unsafe {
+            OpenInputDesktop(
+                windows::Win32::System::StationsAndDesktops::DESKTOP_CONTROL_FLAGS(0),
+                false,
+                DESKTOP_READOBJECTS,
+            )
+        }) else {
+            return true;
+        };
+        let name = desktop_name(desktop);
+        unsafe {
+            let _ = CloseDesktop(desktop);
+        }
+        name.is_some_and(|n| !n.eq_ignore_ascii_case("default"))
+    }
+
     /// Attaches the calling thread to the current input desktop.
     ///
     /// Returns true when the thread is on the input desktop (already or after
@@ -273,7 +292,7 @@ mod imp {
 }
 
 #[cfg(windows)]
-pub use imp::{active_profile, attach_input_desktop};
+pub use imp::{active_profile, attach_input_desktop, on_secure_desktop};
 
 /// True when this process runs as LocalSystem (the service-supervised host).
 #[cfg(windows)]
@@ -429,11 +448,84 @@ pub fn console_user() -> Result<ConsoleUser, String> {
 /// waiting for it. Used for the sign-in browser page.
 #[cfg(windows)]
 pub fn launch_as_console_user(exe: &str, args: &[&str]) -> Result<(), String> {
+    let process = create_as_console_user(exe, args, None)?;
+    unsafe {
+        let _ = windows::Win32::Foundation::CloseHandle(process);
+    }
+    Ok(())
+}
+
+/// A process of the console user, killed when this is dropped.
+#[cfg(windows)]
+pub struct PipedChild {
+    pub process: windows::Win32::Foundation::HANDLE,
+    pub stdin: std::fs::File,
+    pub stdout: Option<std::fs::File>,
+}
+
+// SAFETY: a process handle may be used from any thread.
+#[cfg(windows)]
+unsafe impl Send for PipedChild {}
+
+#[cfg(windows)]
+impl Drop for PipedChild {
+    fn drop(&mut self) {
+        unsafe {
+            let _ = windows::Win32::System::Threading::TerminateProcess(self.process, 0);
+            let _ = windows::Win32::Foundation::CloseHandle(self.process);
+        }
+    }
+}
+
+/// Like `launch_as_console_user`, windowless and with its stdin and stdout.
+#[cfg(windows)]
+pub fn pipe_as_console_user(exe: &str, args: &[&str]) -> Result<PipedChild, String> {
+    use std::os::windows::io::{AsRawHandle, FromRawHandle};
+    use windows::Win32::Foundation::{SetHandleInformation, HANDLE, HANDLE_FLAG_INHERIT};
+    use windows::Win32::System::Pipes::CreatePipe;
+
+    let pipe = || -> Result<(std::fs::File, std::fs::File), String> {
+        let (mut read, mut write) = (HANDLE::default(), HANDLE::default());
+        unsafe {
+            CreatePipe(&mut read, &mut write, None, 0).map_err(|e| format!("CreatePipe: {e}"))?;
+            Ok((
+                std::fs::File::from_raw_handle(read.0),
+                std::fs::File::from_raw_handle(write.0),
+            ))
+        }
+    };
+    let (their_in, stdin) = pipe()?;
+    let (stdout, their_out) = pipe()?;
+    let theirs = [
+        HANDLE(their_in.as_raw_handle()),
+        HANDLE(their_out.as_raw_handle()),
+    ];
+    for handle in theirs {
+        unsafe { SetHandleInformation(handle, HANDLE_FLAG_INHERIT.0, HANDLE_FLAG_INHERIT) }
+            .map_err(|e| format!("SetHandleInformation: {e}"))?;
+    }
+    let process = create_as_console_user(exe, args, Some(&theirs))?;
+    Ok(PipedChild {
+        process,
+        stdin,
+        stdout: Some(stdout),
+    })
+}
+
+/// Returns the process handle. `stdio` is stdin and stdout, both inheritable.
+#[cfg(windows)]
+fn create_as_console_user(
+    exe: &str,
+    args: &[&str],
+    stdio: Option<&[windows::Win32::Foundation::HANDLE; 2]>,
+) -> Result<windows::Win32::Foundation::HANDLE, String> {
     use windows::core::PWSTR;
     use windows::Win32::Foundation::CloseHandle;
     use windows::Win32::System::Threading::{
-        CreateProcessAsUserW, CREATE_UNICODE_ENVIRONMENT, PROCESS_CREATION_FLAGS,
-        PROCESS_INFORMATION, STARTUPINFOEXW,
+        CreateProcessAsUserW, DeleteProcThreadAttributeList, InitializeProcThreadAttributeList,
+        UpdateProcThreadAttribute, CREATE_NO_WINDOW, CREATE_UNICODE_ENVIRONMENT,
+        EXTENDED_STARTUPINFO_PRESENT, LPPROC_THREAD_ATTRIBUTE_LIST, PROCESS_INFORMATION,
+        PROC_THREAD_ATTRIBUTE_HANDLE_LIST, STARTF_USESTDHANDLES, STARTUPINFOEXW,
     };
 
     let user = console_user()?;
@@ -456,6 +548,39 @@ pub fn launch_as_console_user(exe: &str, args: &[&str]) -> Result<(), String> {
     let mut si = STARTUPINFOEXW::default();
     si.StartupInfo.cb = std::mem::size_of::<STARTUPINFOEXW>() as u32;
     si.StartupInfo.lpDesktop = PWSTR(desktop.as_mut_ptr());
+    let mut flags = CREATE_UNICODE_ENVIRONMENT;
+
+    // The child inherits these two handles and no other: the rest of this
+    // process belongs to SYSTEM. Usize elements keep the list aligned.
+    let mut attributes: Vec<usize> = Vec::new();
+    if let Some(stdio) = stdio {
+        si.StartupInfo.dwFlags |= STARTF_USESTDHANDLES;
+        si.StartupInfo.hStdInput = stdio[0];
+        si.StartupInfo.hStdOutput = stdio[1];
+        let mut size = 0usize;
+        unsafe {
+            // The first call only reports the size, as an error.
+            let _ = InitializeProcThreadAttributeList(None, 1, None, &mut size);
+            attributes.resize(size.div_ceil(std::mem::size_of::<usize>()), 0);
+            let list = LPPROC_THREAD_ATTRIBUTE_LIST(attributes.as_mut_ptr() as *mut _);
+            InitializeProcThreadAttributeList(Some(list), 1, None, &mut size)
+                .map_err(|e| format!("InitializeProcThreadAttributeList: {e}"))?;
+            si.lpAttributeList = list;
+            if let Err(e) = UpdateProcThreadAttribute(
+                list,
+                0,
+                PROC_THREAD_ATTRIBUTE_HANDLE_LIST as usize,
+                Some(stdio.as_ptr() as *const _),
+                std::mem::size_of_val(stdio),
+                None,
+                None,
+            ) {
+                DeleteProcThreadAttributeList(list);
+                return Err(format!("UpdateProcThreadAttribute: {e}"));
+            }
+        }
+        flags |= EXTENDED_STARTUPINFO_PRESENT | CREATE_NO_WINDOW;
+    }
 
     let mut pi = PROCESS_INFORMATION::default();
     let created = unsafe {
@@ -465,22 +590,24 @@ pub fn launch_as_console_user(exe: &str, args: &[&str]) -> Result<(), String> {
             Some(PWSTR(command.as_mut_ptr())),
             None,
             None,
-            false,
-            PROCESS_CREATION_FLAGS(CREATE_UNICODE_ENVIRONMENT.0),
+            stdio.is_some(),
+            flags,
             Some(user.environment as *const _),
             windows::core::PCWSTR::null(),
             &si.StartupInfo,
             &mut pi,
         )
     };
-    if created.is_err() {
-        return Err(format!("CreateProcessAsUserW ({exe}): {:?}", created.err()));
+    if stdio.is_some() {
+        unsafe { DeleteProcThreadAttributeList(si.lpAttributeList) };
+    }
+    if let Err(e) = created {
+        return Err(format!("CreateProcessAsUserW ({exe}): {e:?}"));
     }
     unsafe {
         let _ = CloseHandle(pi.hThread);
-        let _ = CloseHandle(pi.hProcess);
     }
-    Ok(())
+    Ok(pi.hProcess)
 }
 
 #[cfg(not(windows))]

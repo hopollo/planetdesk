@@ -75,6 +75,30 @@ class PdStrings {
   String get quality => _t('Quality', 'Qualité');
   String get screen => _t('Screen', 'Écran');
   String get window => _t('Window', 'Fenêtre');
+  String get windows => _t('Windows', 'Fenêtres');
+  String get wholeScreen => _t('Whole screen', 'Tout l’écran');
+  String get minimized => _t('minimized', 'réduite');
+
+  /// Notice for a `window_status` from the host, null when nothing is wrong.
+  String? windowStatus(String status) => switch (status) {
+    'closed' => _t(
+      'The window was closed. Showing the whole screen.',
+      'La fenêtre a été fermée. Affichage de tout l’écran.',
+    ),
+    'failed' => _t(
+      'This window cannot be shown. Showing the whole screen.',
+      'Impossible d’afficher cette fenêtre. Affichage de tout l’écran.',
+    ),
+    'minimized' => _t(
+      'Paused: the window is minimized on the PC.',
+      'En pause : la fenêtre est réduite sur le PC.',
+    ),
+    'secure' => _t(
+      'The PC shows a secure screen. The window will come back.',
+      'Le PC affiche un écran sécurisé. La fenêtre reviendra.',
+    ),
+    _ => null,
+  };
   String get privacy => _t('Privacy', 'Confidentialité');
   String get sound => _t('Sound', 'Son');
   String get tools => _t('Tools', 'Outils');

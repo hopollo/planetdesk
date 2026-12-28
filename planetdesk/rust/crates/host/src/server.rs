@@ -307,6 +307,10 @@ struct CaptureSession {
     /// Codec the encoder really selected, which may differ from the request
     /// when the machine has no HEVC MFT.
     codec: VideoCodec,
+    /// Window being streamed, 0 for a whole display.
+    window_id: u32,
+    /// Set when a window capture ended by itself (the window was resized).
+    lost: Arc<AtomicBool>,
 }
 
 impl Drop for CaptureSession {
@@ -344,6 +348,7 @@ impl Drop for StopOnDrop {
 /// answering pings and audio while a slow laptop GPU/WGC initializes.
 struct PendingCapture {
     generation: u64,
+    window_id: u32,
     stop: Arc<AtomicBool>,
     display_index: u32,
     device_name: Option<String>,
@@ -357,6 +362,7 @@ struct PendingCapture {
 fn spawn_capture_start(
     done: tokio::sync::mpsc::UnboundedSender<(u64, Result<CaptureSession>)>,
     generation: u64,
+    window_id: u32,
     display_index: u32,
     device_name: Option<String>,
     fps: u32,
@@ -374,6 +380,7 @@ fn spawn_capture_start(
                 .build()
             {
                 Ok(rt) => rt.block_on(start_video(
+                    window_id,
                     display_index,
                     device_name,
                     fps,
@@ -389,6 +396,59 @@ fn spawn_capture_start(
     if let Err(e) = spawned {
         warn!(error = %e, "could not start capture task");
         let _ = report.send((generation, Err(anyhow!("capture task failed: {e}"))));
+    }
+}
+
+/// Stops any start still in progress and begins a new one. The caller drops the
+/// running capture first when there is one.
+#[allow(clippy::too_many_arguments)]
+fn begin_capture(
+    pending: &mut Option<PendingCapture>,
+    generation: &mut u64,
+    done: &tokio::sync::mpsc::UnboundedSender<(u64, Result<CaptureSession>)>,
+    media: &mpsc::Sender<bytes::BytesMut>,
+    window_id: u32,
+    display_index: u32,
+    device_name: Option<String>,
+    fps: u32,
+    kbps: u32,
+    codec: VideoCodec,
+    reconfigure: bool,
+) {
+    if let Some(p) = pending.take() {
+        p.stop.store(true, Ordering::Relaxed);
+    }
+    *generation = generation.wrapping_add(1);
+    let stop = Arc::new(AtomicBool::new(false));
+    *pending = Some(PendingCapture {
+        generation: *generation,
+        window_id,
+        stop: stop.clone(),
+        display_index,
+        device_name: device_name.clone(),
+        fps,
+        kbps,
+        codec,
+        reconfigure,
+    });
+    spawn_capture_start(
+        done.clone(),
+        *generation,
+        window_id,
+        display_index,
+        device_name,
+        fps,
+        kbps,
+        codec,
+        media.clone(),
+        stop,
+    );
+}
+
+/// Points input at the streamed window, wherever it is now.
+fn target_window(id: u32) {
+    if let Some((x, y, w, h)) = crate::capture_window::bounds(id) {
+        crate::inject::set_target_rect(x, y, w, h);
     }
 }
 
@@ -800,6 +860,10 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
         caps.feature_bits |= features::INPUT_CHANNEL;
         caps.features.push("input_channel".into());
     }
+    if crate::capture_window::supported() {
+        caps.feature_bits |= features::WINDOW_CAPTURE;
+        caps.features.push("window_capture".into());
+    }
     caps.host_version = env!("CARGO_PKG_VERSION").to_string();
     caps.can_self_update = crate::update::can_self_update();
     let hello = Envelope {
@@ -854,6 +918,81 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
     let mut virtual_active = false;
     let mut virtual_supported = crate::virtual_display::supported();
     let mut virtual_error = String::new();
+
+    // Single-window view: the window the controller picked, 0 for the whole
+    // screen. While Windows shows the lock screen or a UAC prompt the whole
+    // screen is streamed instead, and the choice is kept.
+    let mut window = 0u32;
+    let mut window_secure = false;
+    let mut window_status = "";
+    let mut window_bounds = None;
+    // While a button is down the input area stays put. Following a window that
+    // is being dragged by its title bar would make it run away.
+    let mut pointer_held = false;
+    let mut window_tick = tokio::time::interval(Duration::from_millis(200));
+    window_tick.set_missed_tick_behavior(tokio::time::MissedTickBehavior::Delay);
+
+    macro_rules! send_state {
+        ($active:expr) => {{
+            let state = reply(
+                seq,
+                capture_state(
+                    &cfg,
+                    capture.as_ref(),
+                    $active,
+                    cur_fps,
+                    cur_codec,
+                    cur_display,
+                    cur_display_name.as_deref(),
+                    virtual_active,
+                    virtual_supported,
+                    &virtual_error,
+                    window_status,
+                ),
+            );
+            let bytes = encode_envelope(&state)?;
+            crate::multi::hub().set_capture_state(bytes.clone());
+            crate::multi::hub().broadcast_media(bytes.clone());
+            out_tx.send(bytes).await.ok();
+        }};
+    }
+    // Restarts the stream with the current settings and window choice.
+    macro_rules! restart_capture {
+        () => {{
+            drop(capture.take());
+            begin_capture(
+                &mut pending_capture,
+                &mut capture_start_gen,
+                &capture_start_tx,
+                &media_tx,
+                if window_secure { 0 } else { window },
+                cur_display,
+                cur_display_name.clone(),
+                cur_fps,
+                cur_kbps,
+                cur_codec,
+                true,
+            );
+        }};
+    }
+    // Clicks and keys go to whatever is in front, so the picked window has to
+    // be there before they are sent.
+    macro_rules! focus_window {
+        () => {{
+            if window != 0 && !window_secure {
+                let id = window;
+                if !crate::capture_window::in_front(id) || crate::capture_window::minimized(id) {
+                    let _ = tokio::task::spawn_blocking(move || {
+                        crate::capture_window::bring_to_front(id)
+                    })
+                    .await;
+                }
+                if capture.as_ref().is_some_and(|c| c.window_id == id) {
+                    target_window(id);
+                }
+            }
+        }};
+    }
 
     // Clipboard mirroring: text, images and file lists are pushed to the
     // controller when the host clipboard changes, and applied here when the
@@ -986,30 +1125,37 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
                             .zip(cur_display_name.as_deref())
                             .map(|(vm, name)| vm.device_name.eq_ignore_ascii_case(name))
                             .unwrap_or(false);
-                        let state = reply(
-                            seq,
-                            capture_state(
-                                &cfg,
-                                Some(&c),
-                                true,
-                                cur_fps,
-                                cur_codec,
-                                cur_display,
-                                cur_display_name.as_deref(),
-                                virtual_active,
-                                virtual_supported,
-                                &virtual_error,
-                            ),
-                        );
-                        let state_bytes = encode_envelope(&state)?;
                         crate::multi::hub().set_refresh(c.refresh.clone());
-                        crate::multi::hub().set_capture_state(state_bytes.clone());
-                        crate::multi::hub().broadcast_media(state_bytes.clone());
-                        out_tx.send(state_bytes).await.ok();
+                        if c.window_id != 0 {
+                            target_window(c.window_id);
+                            window_status = "";
+                        }
                         capture = Some(c);
+                        send_state!(true);
+                        // The encoder may have sent its first keyframe before
+                        // this state. The controller rebuilds its decoder on
+                        // the state, so it needs a keyframe that follows it.
+                        if let Some(c) = capture.as_ref() {
+                            c.refresh.store(true, Ordering::Relaxed);
+                        }
                     }
                     Err(e) => {
                         warn!(error = %e, "capture start failed");
+                        if pending.window_id != 0 {
+                            // Show the whole screen rather than nothing.
+                            window_status = if crate::capture_window::exists(window) {
+                                "failed"
+                            } else {
+                                "closed"
+                            };
+                            window = 0;
+                            cur_display = pending.display_index;
+                            cur_display_name = pending.device_name;
+                            cur_fps = pending.fps;
+                            cur_kbps = pending.kbps;
+                            restart_capture!();
+                            continue;
+                        }
                         let message = if pending.reconfigure {
                             format!("capture reconfigure failed: {e}")
                         } else {
@@ -1054,6 +1200,54 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
                     }
                 }
                 seq += 1;
+                continue;
+            }
+            _ = window_tick.tick(), if window != 0 => {
+                if !crate::capture_window::exists(window) {
+                    info!("the streamed window was closed");
+                    window = 0;
+                    window_secure = false;
+                    window_status = "closed";
+                    restart_capture!();
+                    continue;
+                }
+                let secure = crate::desktop::on_secure_desktop();
+                if secure != window_secure {
+                    info!(secure, "secure desktop changed, switching the stream");
+                    window_secure = secure;
+                    window_status = if secure { "secure" } else { "" };
+                    restart_capture!();
+                    continue;
+                }
+                let Some(c) = capture.as_ref().filter(|c| c.window_id == window) else {
+                    continue;
+                };
+                if crate::capture_window::minimized(window) {
+                    if window_status != "minimized" {
+                        window_status = "minimized";
+                        send_state!(true);
+                    }
+                    continue;
+                }
+                let bounds = crate::capture_window::bounds(window);
+                let settled = bounds == window_bounds;
+                window_bounds = bounds;
+                if c.lost.load(Ordering::Relaxed) {
+                    // Wait for the end of a resize, not every step of it.
+                    if settled {
+                        window_status = "";
+                        restart_capture!();
+                    }
+                    continue;
+                }
+                if window_status == "minimized" {
+                    window_status = "";
+                    c.refresh.store(true, Ordering::Relaxed);
+                    send_state!(true);
+                }
+                if !pointer_held {
+                    target_window(window);
+                }
                 continue;
             }
             _ = clip_tick.tick() => {
@@ -1145,25 +1339,7 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
                     out_tx.send(encode_envelope(&pong)?).await.ok();
                 }
                 Some(v1::envelope::Body::CaptureDescribe(_)) => {
-                    let state = reply(
-                        seq,
-                        capture_state(
-                            &cfg,
-                            capture.as_ref(),
-                            false,
-                            cur_fps,
-                            cur_codec,
-                            cur_display,
-                            cur_display_name.as_deref(),
-                            virtual_active,
-                            virtual_supported,
-                            &virtual_error,
-                        ),
-                    );
-                    let state_bytes = encode_envelope(&state)?;
-                    crate::multi::hub().set_capture_state(state_bytes.clone());
-                    crate::multi::hub().broadcast_media(state_bytes.clone());
-                    out_tx.send(state_bytes).await.ok();
+                    send_state!(false);
                 }
                 Some(v1::envelope::Body::CaptureSelect(sel)) => {
                     crate::cursor_blend::LOCAL_CURSOR.store(sel.local_cursor, Ordering::Relaxed);
@@ -1175,6 +1351,18 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
                             c.stop.store(true, Ordering::Relaxed);
                         }
                     }
+                    window = sel.window_id;
+                    window_status = "";
+                    pointer_held = false;
+                    if window != 0 && !crate::capture_window::exists(window) {
+                        window = 0;
+                        window_status = "closed";
+                    }
+                    window_secure = window != 0 && crate::desktop::on_secure_desktop();
+                    if window_secure {
+                        window_status = "secure";
+                    }
+                    focus_window!();
                     let (device_name, _) = display_target(sel.display_index);
                     let fps = clamp_fps(
                         if sel.fps == 0 { cfg.fps } else { sel.fps },
@@ -1199,30 +1387,40 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
                     if !sel.codec.is_empty() {
                         cur_codec = VideoCodec::parse(&sel.codec);
                     }
-                    capture_start_gen = capture_start_gen.wrapping_add(1);
-                    let generation = capture_start_gen;
-                    let capture_stop = Arc::new(AtomicBool::new(false));
-                    pending_capture = Some(PendingCapture {
-                        generation,
-                        stop: capture_stop.clone(),
-                        display_index: sel.display_index,
-                        device_name: device_name.clone(),
-                        fps,
-                        kbps: bitrate,
-                        codec: cur_codec,
-                        reconfigure: false,
-                    });
-                    spawn_capture_start(
-                        capture_start_tx.clone(),
-                        generation,
+                    begin_capture(
+                        &mut pending_capture,
+                        &mut capture_start_gen,
+                        &capture_start_tx,
+                        &media_tx,
+                        if window_secure { 0 } else { window },
                         sel.display_index,
-                        device_name.clone(),
+                        device_name,
                         fps,
                         bitrate,
                         cur_codec,
-                        media_tx.clone(),
-                        capture_stop,
+                        false,
                     );
+                }
+                Some(v1::envelope::Body::WindowListRequest(_)) => {
+                    let rows = tokio::task::spawn_blocking(crate::capture_window::list)
+                        .await
+                        .unwrap_or_default();
+                    let windows = rows
+                        .into_iter()
+                        .map(|w| v1::WindowInfo {
+                            id: w.id,
+                            title: w.title,
+                            app: w.app,
+                            width: w.width,
+                            height: w.height,
+                            minimized: w.minimized,
+                        })
+                        .collect();
+                    let list = reply(
+                        seq,
+                        v1::envelope::Body::WindowList(v1::WindowList { windows }),
+                    );
+                    out_tx.send(encode_envelope(&list)?).await.ok();
                 }
                 Some(v1::envelope::Body::CaptureUpdate(u)) => {
                     if u.request_keyframe {
@@ -1267,29 +1465,18 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
                         if let Some(c) = capture.take() {
                             c.stop.store(true, Ordering::Relaxed);
                         }
-                        capture_start_gen = capture_start_gen.wrapping_add(1);
-                        let generation = capture_start_gen;
-                        let capture_stop = Arc::new(AtomicBool::new(false));
-                        pending_capture = Some(PendingCapture {
-                            generation,
-                            stop: capture_stop.clone(),
-                            display_index: base_display,
-                            device_name: base_name.clone(),
-                            fps,
-                            kbps,
-                            codec,
-                            reconfigure: true,
-                        });
-                        spawn_capture_start(
-                            capture_start_tx.clone(),
-                            generation,
+                        begin_capture(
+                            &mut pending_capture,
+                            &mut capture_start_gen,
+                            &capture_start_tx,
+                            &media_tx,
+                            if window_secure { 0 } else { window },
                             base_display,
                             base_name,
                             fps,
                             kbps,
                             codec,
-                            media_tx.clone(),
-                            capture_stop,
+                            true,
                         );
                     }
                 }
@@ -1332,32 +1519,20 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
                                     && !crate::virtual_display::is_virtual_device(&d.device_name)
                             }) {
                                 let fps = clamp_fps(cur_fps, d.index, Some(d.device_name.as_str()));
-                                capture_start_gen = capture_start_gen.wrapping_add(1);
-                                let generation = capture_start_gen;
-                                let capture_stop = Arc::new(AtomicBool::new(false));
-                                pending_capture = Some(PendingCapture {
-                                    generation,
-                                    stop: capture_stop.clone(),
-                                    display_index: d.index,
-                                    // Physical displays keep the historical
-                                    // index mapping; only virtual monitors are
-                                    // resolved by device name.
-                                    device_name: None,
-                                    fps,
-                                    kbps: cur_kbps,
-                                    codec: cur_codec,
-                                    reconfigure: true,
-                                });
-                                spawn_capture_start(
-                                    capture_start_tx.clone(),
-                                    generation,
+                                begin_capture(
+                                    &mut pending_capture,
+                                    &mut capture_start_gen,
+                                    &capture_start_tx,
+                                    &media_tx,
+                                    if window_secure { 0 } else { window },
                                     d.index,
+                                    // Physical displays keep the historical index mapping; only
+                                    // virtual monitors are resolved by device name.
                                     None,
                                     fps,
                                     cur_kbps,
                                     cur_codec,
-                                    media_tx.clone(),
-                                    capture_stop,
+                                    true,
                                 );
                             }
                         }
@@ -1431,27 +1606,13 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
                             }
                         }
                     }
-                    let state = reply(
-                        seq,
-                        capture_state(
-                            &cfg,
-                            capture.as_ref(),
-                            capture.is_some(),
-                            cur_fps,
-                            cur_codec,
-                            cur_display,
-                            cur_display_name.as_deref(),
-                            virtual_active,
-                            virtual_supported,
-                            &virtual_error,
-                        ),
-                    );
-                    let state_bytes = encode_envelope(&state)?;
-                    crate::multi::hub().set_capture_state(state_bytes.clone());
-                    crate::multi::hub().broadcast_media(state_bytes.clone());
-                    out_tx.send(state_bytes).await.ok();
+                    send_state!(capture.is_some());
                 }
                 Some(v1::envelope::Body::InputPointer(p)) => {
+                    if p.buttons != 0 && !pointer_held {
+                        focus_window!();
+                    }
+                    pointer_held = p.buttons != 0;
                     if p.relative {
                         tracing::debug!(
                             dx = p.move_dx,
@@ -1465,8 +1626,19 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
                         crate::inject::pointer(&p);
                     }
                 }
-                Some(v1::envelope::Body::InputTouch(t)) => crate::inject::touch(&t),
-                Some(v1::envelope::Body::InputKey(k)) => crate::inject::key(&k),
+                Some(v1::envelope::Body::InputTouch(t)) => {
+                    if t.action == 0 && !pointer_held {
+                        focus_window!();
+                    }
+                    pointer_held = t.action <= 1;
+                    crate::inject::touch(&t);
+                }
+                Some(v1::envelope::Body::InputKey(k)) => {
+                    if k.down {
+                        focus_window!();
+                    }
+                    crate::inject::key(&k);
+                }
                 Some(v1::envelope::Body::InputGamepad(g)) => {
                     // Old controllers send unsequenced states (seq == 0); a
                     // sequenced sender is filtered so a state that was
@@ -1479,7 +1651,10 @@ async fn handle(io: SessionIo, cfg: SessionConfig, controller_gen: &mut Option<u
                         crate::inject::gamepad(&g);
                     }
                 }
-                Some(v1::envelope::Body::InputScroll(s)) => crate::inject::scroll(s.dx, s.dy),
+                Some(v1::envelope::Body::InputScroll(s)) => {
+                    focus_window!();
+                    crate::inject::scroll(s.dx, s.dy);
+                }
                 Some(v1::envelope::Body::Capabilities(caps)) => {
                     audio_opus = caps.feature_bits & features::AUDIO_OPUS != 0;
                 }
@@ -2107,6 +2282,7 @@ fn capture_state(
     virtual_active: bool,
     virtual_supported: bool,
     virtual_error: &str,
+    window_status: &str,
 ) -> v1::envelope::Body {
     let displays = crate::capture::list_displays();
     // Enumeration order is not stable when a monitor is attached (the virtual
@@ -2143,6 +2319,8 @@ fn capture_state(
         virtual_display_active: virtual_active,
         virtual_display_supported: virtual_supported,
         virtual_display_error: virtual_error.to_string(),
+        window_id: capture.map_or(0, |c| c.window_id),
+        window_status: window_status.to_string(),
     })
 }
 
@@ -2372,7 +2550,9 @@ mod display_target_tests {
     }
 }
 
+#[allow(clippy::too_many_arguments)]
 async fn start_video(
+    window_id: u32,
     display_index: u32,
     device_name: Option<String>,
     fps: u32,
@@ -2390,6 +2570,7 @@ async fn start_video(
         let gpu_stop = Arc::new(AtomicBool::new(false));
         mirror_stop(stop.clone(), gpu_stop.clone());
         match start_video_gpu(
+            window_id,
             display_index,
             device_name.clone(),
             fps,
@@ -2403,7 +2584,8 @@ async fn start_video(
             Ok(session) => return Ok(session),
             Err(e) => {
                 gpu_stop.store(true, Ordering::Relaxed);
-                if stop.load(Ordering::Relaxed) {
+                // The CPU path only knows whole displays.
+                if window_id != 0 || stop.load(Ordering::Relaxed) {
                     return Err(e);
                 }
                 warn!(error = %format!("{e:#}"), "zero-copy capture unavailable, falling back to CPU capture")
@@ -2903,8 +3085,7 @@ mod rate_control_tests {
             ("5 Mbps far away", 150, 20_000, 5_000.0),
         ] {
             for buffer_ms in [15.0, 30.0, 60.0] {
-                let (got, mid, high, lost) =
-                    stream(base, target * 1000, 0.0, buffer_ms, |_| kbps);
+                let (got, mid, high, lost) = stream(base, target * 1000, 0.0, buffer_ms, |_| kbps);
                 let line = format!(
                     "{name}, {buffer_ms} ms buffer: {got:.0} kbps, age {mid} ms, p95 {high} ms, {:.1}% lost",
                     lost * 100.0
@@ -2928,10 +3109,28 @@ mod rate_control_tests {
         let links: Vec<(&str, u64, u32, f64, Link)> = vec![
             ("wired LAN", 1, 30_000, 29_000.0, pausing(900_000.0, 1, 0)),
             ("5 GHz Wi-Fi", 3, 30_000, 29_000.0, pausing(200_000.0, 1, 0)),
-            ("jittery Wi-Fi", 15, 8_100, 5_000.0, pausing(11_000.0, 3000, 250)),
-            ("very jittery Wi-Fi", 15, 8_100, 4_000.0, pausing(11_000.0, 1000, 150)),
+            (
+                "jittery Wi-Fi",
+                15,
+                8_100,
+                5_000.0,
+                pausing(11_000.0, 3000, 250),
+            ),
+            (
+                "very jittery Wi-Fi",
+                15,
+                8_100,
+                4_000.0,
+                pausing(11_000.0, 1000, 150),
+            ),
             ("fiber", 20, 20_000, 19_000.0, pausing(100_000.0, 1, 0)),
-            ("other continent", 150, 20_000, 19_000.0, pausing(100_000.0, 1, 0)),
+            (
+                "other continent",
+                150,
+                20_000,
+                19_000.0,
+                pausing(100_000.0, 1, 0),
+            ),
             ("4G", 50, 8_100, 5_000.0, pausing(20_000.0, 3000, 200)),
             ("weak 4G", 80, 8_100, 1_500.0, pausing(3_000.0, 3000, 200)),
             ("ADSL upload", 35, 8_100, 500.0, pausing(1_000.0, 1, 0)),
@@ -3103,7 +3302,9 @@ pub fn prewarm_encoder(fps: u32, bitrate_kbps: u32, codec: &str) {
 
 /// DXGI duplication straight into the hardware encoder, no CPU round trip.
 #[cfg(windows)]
+#[allow(clippy::too_many_arguments)]
 async fn start_video_gpu(
+    window_id: u32,
     display_index: u32,
     device_name: Option<String>,
     fps: u32,
@@ -3115,11 +3316,20 @@ async fn start_video_gpu(
     // Resolve the output by its Windows device name when we have one: adding a
     // virtual monitor renumbers every output, so index alone is not stable.
     // A parked encoder brings its device: the encoder is bound to it.
-    let mut parked = take_parked(device_name.as_deref(), display_index);
+    // Windows come in any size, so their encoders are never parked.
+    let mut parked = match window_id {
+        0 => take_parked(device_name.as_deref(), display_index),
+        _ => None,
+    };
     let (device, output_index) = match parked.as_ref() {
         Some(p) => (p.device.clone(), p.key.output_index),
+        None if window_id != 0 => create_capture_device(None, display_index)?,
         None => create_capture_device(device_name.as_deref(), display_index)?,
     };
+    let (cap_tx, cap_rx) = sync_channel(3);
+    let refresh = Arc::new(AtomicBool::new(false));
+    let lost = Arc::new(AtomicBool::new(false));
+    let mut stop_guard = StopOnDrop::new(stop.clone());
     // A capture being replaced (reconfigure, reconnect) releases its
     // duplication asynchronously, so give it a moment before giving up on the
     // zero-copy path.
@@ -3128,6 +3338,14 @@ async fn start_video_gpu(
     // and the async worker threads are reused.
     let mut attempt = 0;
     let (width, height) = loop {
+        if window_id != 0 {
+            let (device, tx) = (device.clone(), cap_tx.clone());
+            let (stop, lost) = (stop.clone(), lost.clone());
+            break tokio::task::spawn_blocking(move || {
+                crate::capture_window::start(device, window_id, fps, tx, stop, lost)
+            })
+            .await??;
+        }
         if stop.load(Ordering::Relaxed) {
             return Err(anyhow!("capture cancelled"));
         }
@@ -3170,18 +3388,20 @@ async fn start_video_gpu(
         }
     }
 
-    let (cap_tx, cap_rx) = sync_channel(3);
-    let refresh = Arc::new(AtomicBool::new(false));
-    crate::capture_dxgi::start_display_duplication(
-        device.clone(),
-        device_name.clone(),
-        output_index,
-        fps,
-        cap_tx,
-        stop.clone(),
-        refresh.clone(),
-    )?;
-    let mut stop_guard = StopOnDrop::new(stop.clone());
+    if window_id == 0 {
+        crate::capture_dxgi::start_display_duplication(
+            device.clone(),
+            device_name.clone(),
+            output_index,
+            fps,
+            cap_tx,
+            stop.clone(),
+            refresh.clone(),
+        )?;
+    } else {
+        // The encoder loop ends when the capture thread's sender is gone.
+        drop(cap_tx);
+    }
 
     let stop_enc = stop.clone();
     let refresh_enc = refresh.clone();
@@ -3344,6 +3564,9 @@ async fn start_video_gpu(
                 worst_lag_ms = worst_lag_us / 1000,
                 "zero-copy encoder stopped"
             );
+            if window_id != 0 {
+                return;
+            }
             // Keep it warm for the next session instead of tearing it down.
             let key = ParkKey {
                 codec: enc.codec(),
@@ -3368,6 +3591,8 @@ async fn start_video_gpu(
         width,
         height,
         codec,
+        window_id,
+        lost,
     })
 }
 
@@ -3536,6 +3761,8 @@ async fn start_video_cpu(
         width: w,
         height: h,
         codec,
+        window_id: 0,
+        lost: Arc::new(AtomicBool::new(false)),
     })
 }
 

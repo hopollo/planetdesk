@@ -61,6 +61,8 @@ pub mod features {
     /// The host can admit additional view-only connections and relay a
     /// control handover request to the active controller.
     pub const MULTI_VIEWER: u64 = 1 << 18;
+    /// The host lists its windows and can stream a single one.
+    pub const WINDOW_CAPTURE: u64 = 1 << 19;
 }
 
 /// SCTP stream id of the unordered, no-retransmit WebRTC data channel that

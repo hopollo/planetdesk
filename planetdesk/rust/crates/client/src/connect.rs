@@ -75,6 +75,30 @@ pub struct SessionStats {
     pub mic_ready: bool,
     /// Why the host could not play the microphone, empty otherwise.
     pub mic_error: String,
+    /// Host advertises `window_capture`.
+    pub window_supported: bool,
+    /// Window the controller asked for, 0 for the whole screen. Sent again
+    /// after a reconnect.
+    pub req_window_id: u32,
+    /// Window the host is streaming now, 0 for the whole screen.
+    pub window_id: u32,
+    /// `closed`, `minimized`, `secure`, `failed` or empty.
+    pub window_status: String,
+    /// Bumped on each new non-empty status, so the app shows it once.
+    pub window_status_rev: u64,
+    /// Newest window list from the host, front to back.
+    pub windows: Vec<WindowRow>,
+    pub window_lists: u64,
+}
+
+#[derive(Default, Clone, Debug)]
+pub struct WindowRow {
+    pub id: u32,
+    pub title: String,
+    pub app: String,
+    pub width: u32,
+    pub height: u32,
+    pub minimized: bool,
 }
 
 #[derive(Default, Clone, Debug)]
@@ -91,6 +115,67 @@ pub struct DisplayRow {
 }
 
 impl SessionStats {
+    /// Every `CaptureSelect` is built here so none can forget the window.
+    pub(crate) fn capture_select(&self, display_index: u32) -> v1::CaptureSelect {
+        v1::CaptureSelect {
+            display_index,
+            width: 0,
+            height: 0,
+            fps: self.req_fps,
+            bitrate_kbps: self.req_kbps,
+            codec: if self.req_codec.is_empty() {
+                "h264".into()
+            } else {
+                self.req_codec.clone()
+            },
+            chroma: 0,
+            hdr: false,
+            window_id: self.req_window_id,
+            local_cursor: crate::local_cursor(),
+        }
+    }
+
+    /// Remembers the controller's choice; 0 is the whole screen. False when
+    /// the host cannot capture windows.
+    pub(crate) fn choose_window(&mut self, id: u32) -> bool {
+        if id != 0 && !self.window_supported {
+            return false;
+        }
+        self.req_window_id = id;
+        self.window_status.clear();
+        true
+    }
+
+    pub(crate) fn host_window_support(&mut self, supported: bool) {
+        self.window_supported = supported;
+        if !supported {
+            self.req_window_id = 0;
+            self.window_id = 0;
+            self.window_status.clear();
+            self.windows.clear();
+        }
+    }
+
+    pub(crate) fn host_window_state(&mut self, window_id: u32, status: String) {
+        self.window_id = window_id;
+        let ended = |s: &str| s == "closed" || s == "failed";
+        // The host is back on the whole screen: do not ask for that window
+        // again. "minimized" and "secure" are temporary and keep it.
+        if ended(&status) {
+            self.req_window_id = 0;
+        }
+        // A later plain state must not erase the reason before the app reads it.
+        if status.is_empty() && self.req_window_id == 0 && ended(&self.window_status) {
+            return;
+        }
+        if status != self.window_status {
+            if !status.is_empty() {
+                self.window_status_rev += 1;
+            }
+            self.window_status = status;
+        }
+    }
+
     /// Round trip in ms. Pings leave every second, so once pongs stop coming the
     /// wait itself is the round trip: a frozen link must not keep a good value.
     pub fn rtt_ms(&self) -> f32 {
@@ -117,6 +202,72 @@ mod rtt_tests {
         stats.last_pong = Instant::now().checked_sub(Duration::from_secs(5));
         assert!(stats.last_pong.is_some());
         assert!(stats.rtt_ms() >= 4000.0);
+    }
+}
+
+#[cfg(test)]
+mod window_tests {
+    use super::*;
+
+    fn on_window() -> SessionStats {
+        let mut stats = SessionStats::default();
+        stats.host_window_support(true);
+        assert!(stats.choose_window(42));
+        stats.host_window_state(42, String::new());
+        stats
+    }
+
+    #[test]
+    fn every_capture_select_carries_the_chosen_window() {
+        let mut stats = on_window();
+        let select = stats.capture_select(1);
+        assert_eq!((select.window_id, select.display_index), (42, 1));
+        assert_eq!(select.codec, "h264");
+        assert!(stats.choose_window(0));
+        assert_eq!(stats.capture_select(1).window_id, 0);
+    }
+
+    #[test]
+    fn a_host_without_the_feature_never_gets_a_window() {
+        let mut stats = SessionStats::default();
+        assert!(!stats.choose_window(7));
+        assert!(stats.choose_window(0));
+        // Reconnecting to an older host drops the earlier choice.
+        let mut stats = on_window();
+        stats.host_window_support(false);
+        assert_eq!(stats.capture_select(0).window_id, 0);
+    }
+
+    #[test]
+    fn closed_and_failed_clear_the_choice_and_stay_readable() {
+        for end in ["closed", "failed"] {
+            let mut stats = on_window();
+            stats.host_window_state(0, end.into());
+            stats.host_window_state(0, String::new());
+            assert_eq!(stats.req_window_id, 0);
+            assert_eq!(stats.window_status, end);
+            assert_eq!(stats.window_status_rev, 1);
+        }
+    }
+
+    #[test]
+    fn minimized_and_secure_keep_the_choice() {
+        for (id, pause) in [(42, "minimized"), (0, "secure")] {
+            let mut stats = on_window();
+            stats.host_window_state(id, pause.into());
+            stats.host_window_state(id, pause.into());
+            assert_eq!(stats.req_window_id, 42);
+            assert_eq!(stats.window_status_rev, 1);
+            stats.host_window_state(42, String::new());
+            assert_eq!(stats.window_status, "");
+        }
+    }
+
+    #[test]
+    fn the_describe_reply_after_a_reconnect_keeps_the_choice() {
+        let mut stats = on_window();
+        stats.host_window_state(0, String::new());
+        assert_eq!(stats.capture_select(0).window_id, 42);
     }
 }
 
@@ -655,7 +806,7 @@ async fn run_stream(
     let mut last_ping = Instant::now();
     let mut capture_requested = false;
     // Stream shape of the capture the decode thread is working on.
-    let mut last_shape: Option<(u32, u32, u32, String)> = None;
+    let mut last_shape: Option<(u32, u32, u32, u32, String)> = None;
 
     loop {
         if stop.load(Ordering::Relaxed) {
@@ -718,6 +869,9 @@ async fn run_stream(
                         s.host_version = caps.host_version.clone();
                         s.can_self_update = caps.can_self_update && !caps.view_only;
                         let on = caps.feature_bits & features::INPUT_CHANNEL != 0;
+                        s.stats.host_window_support(
+                            caps.features.iter().any(|f| f == "window_capture"),
+                        );
                         s.stats.mic_supported =
                             caps.feature_bits & features::MIC != 0 && !caps.view_only;
                         host_input.store(
@@ -746,6 +900,22 @@ async fn run_stream(
                         let mut s = crate::lock_shared(&shared);
                         s.control_request_id = n.request_id;
                         s.control_request = n.viewer_name;
+                    }
+                    Some(v1::envelope::Body::WindowList(list)) => {
+                        let mut s = crate::lock_shared(&shared);
+                        s.stats.window_lists += 1;
+                        s.stats.windows = list
+                            .windows
+                            .into_iter()
+                            .map(|w| WindowRow {
+                                id: w.id,
+                                title: w.title,
+                                app: w.app,
+                                width: w.width,
+                                height: w.height,
+                                minimized: w.minimized,
+                            })
+                            .collect();
                     }
                     Some(v1::envelope::Body::ControlResult(r)) => {
                         let mut s = crate::lock_shared(&shared);
@@ -781,6 +951,7 @@ async fn run_stream(
                         // display switch keeps the resolution.
                         let shape = (
                             state.display_index,
+                            state.window_id,
                             state.width,
                             state.height,
                             state.codec.clone(),
@@ -800,31 +971,14 @@ async fn run_stream(
                         last_shape = Some(shape);
                         if !capture_requested {
                             capture_requested = true;
-                            let (req_fps, req_kbps, req_codec) = {
-                                let s = crate::lock_shared(&shared);
-                                let codec = if s.stats.req_codec.is_empty() {
-                                    "h264".to_string()
-                                } else {
-                                    s.stats.req_codec.clone()
-                                };
-                                (s.stats.req_fps, s.stats.req_kbps, codec)
-                            };
+                            // The host's describe reply names its primary
+                            // screen; 0 is not always it.
+                            let request = crate::lock_shared(&shared)
+                                .stats
+                                .capture_select(state.display_index);
                             let select = Envelope {
                                 seq,
-                                body: Some(v1::envelope::Body::CaptureSelect(v1::CaptureSelect {
-                                    // The host's describe reply names its
-                                    // primary screen; 0 is not always it.
-                                    display_index: state.display_index,
-                                    width: 0,
-                                    height: 0,
-                                    fps: req_fps,
-                                    bitrate_kbps: req_kbps,
-                                    codec: req_codec,
-                                    chroma: 0,
-                                    hdr: false,
-                                    window_id: 0,
-                                    local_cursor: crate::local_cursor(),
-                                })),
+                                body: Some(v1::envelope::Body::CaptureSelect(request)),
                             };
                             seq += 1;
                             let _ = out.send(encode_envelope(&select)?.to_vec());
@@ -846,6 +1000,8 @@ async fn run_stream(
                         s.stats.virtual_display_active = state.virtual_display_active;
                         s.stats.virtual_display_supported = state.virtual_display_supported;
                         s.stats.virtual_display_error = state.virtual_display_error;
+                        s.stats
+                            .host_window_state(state.window_id, state.window_status);
                         if !state.displays.is_empty() {
                             s.stats.displays = state
                                 .displays

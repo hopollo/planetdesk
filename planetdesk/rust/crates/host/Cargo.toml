@@ -43,6 +43,16 @@ windows-capture = "2.0.1"
 openh264 = "0.9.10"
 windows-service = "0.8"
 windows = { workspace = true, features = [
+  "Foundation",
+  "Graphics",
+  "Graphics_Capture",
+  "Graphics_DirectX",
+  "Graphics_DirectX_Direct3D11",
+  "Win32_Graphics_Dwm",
+  "Win32_System_WinRT",
+  "Win32_System_WinRT_Direct3D11",
+  "Win32_System_WinRT_Graphics",
+  "Win32_System_WinRT_Graphics_Capture",
   "Win32_Foundation",
   "Win32_Devices_DeviceAndDriverInstallation",
   "Win32_Devices_FunctionDiscovery",
@@ -75,6 +85,7 @@ windows = { workspace = true, features = [
   "Win32_Graphics_Dxgi_Common",
   "Win32_Graphics_Gdi",
   "Win32_System_LibraryLoader",
+  "Win32_UI_Input_KeyboardAndMouse",
   "Win32_UI_WindowsAndMessaging",
   "Win32_UI_Shell",
   "Win32_NetworkManagement_Ndis",
@@ -82,6 +93,9 @@ windows = { workspace = true, features = [
   "Win32_Networking_WinSock",
   "Win32_System_Registry",
 ] }
+
+[dev-dependencies]
+planetdesk-client = { path = "../client" }
 
 [build-dependencies]
 winresource = "0.1.34"

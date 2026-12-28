@@ -10,6 +10,7 @@ import 'package:flutter/material.dart';
 import 'package:flutter/services.dart';
 
 import '../keyboard/keyboard_sheet.dart';
+import 'clipboard_banner.dart';
 
 import '../../core/audio_sink.dart';
 import '../../core/account.dart';
@@ -31,6 +32,7 @@ import 'remote_view_transform.dart';
 import 'two_finger_trackpad.dart';
 import 'virtual_controls_layer.dart';
 import 'virtual_mouse.dart';
+import 'window_picker.dart';
 
 /// Remote session screen.
 ///
@@ -869,6 +871,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     final next = (failure, signIn);
     if (_videoFailure.value != next) _videoFailure.value = next;
     _maybeEnableVirtualDisplay(stats);
+    _followWindow(stats);
     unawaited(_autoQuality(stats));
     // One-way mouse: the app drives the PC pointer, never the reverse.
     _handleClipboardText(stats);
@@ -878,6 +881,33 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
   }
 
   bool _autoBusy = false;
+
+  int _windowNoticeRev = 0;
+
+  /// Window to ask for again once a restarted session is up, 0 for none.
+  int _restoreWindow = 0;
+
+  /// Tells the user when the streamed window stops being shown, and re-selects
+  /// it after [_restartSession].
+  void _followWindow(Map<String, dynamic> stats) {
+    if (_restoreWindow != 0 &&
+        stats['window_supported'] == true &&
+        ((stats['frames'] as num?) ?? 0) > 0) {
+      final id = _restoreWindow;
+      _restoreWindow = 0;
+      _session?.selectWindow(id);
+    }
+    final rev = (stats['window_status_rev'] as num?)?.toInt() ?? 0;
+    if (rev == _windowNoticeRev) return;
+    _windowNoticeRev = rev;
+    final notice = PdStrings.of(
+      context,
+    ).windowStatus(stats['window_status'] as String? ?? '');
+    if (notice == null) return;
+    ScaffoldMessenger.maybeOf(
+      context,
+    )?.showSnackBar(SnackBar(content: Text(notice)));
+  }
 
   /// Settles the frame rate first, then the bitrate, so the PC's encoder
   /// restarts once and not twice. A quality picked by hand is left alone.
@@ -977,15 +1007,10 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     final messenger = ScaffoldMessenger.maybeOf(context);
     if (messenger == null) return;
     final preview = text.length > 60 ? '${text.substring(0, 60)}…' : text;
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text('PC clipboard: $preview'),
-        duration: const Duration(seconds: 4),
-        action: SnackBarAction(
-          label: 'Copy',
-          onPressed: () => Clipboard.setData(ClipboardData(text: text)),
-        ),
-      ),
+    showClipboardBanner(
+      messenger,
+      'PC clipboard: $preview',
+      onCopy: () => Clipboard.setData(ClipboardData(text: text)),
     );
   }
 
@@ -1001,18 +1026,13 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     }
     final messenger = ScaffoldMessenger.maybeOf(context);
     if (messenger == null) return;
-    messenger.showSnackBar(
-      SnackBar(
-        content: const Text('Image copied on the PC'),
-        duration: const Duration(seconds: 4),
-        action: SnackBarAction(
-          label: 'Copy',
-          onPressed: () async {
-            final png = _session?.clipboardImage();
-            if (png != null) await _copyImageToPhone(png);
-          },
-        ),
-      ),
+    showClipboardBanner(
+      messenger,
+      'Image copied on the PC',
+      onCopy: () async {
+        final png = _session?.clipboardImage();
+        if (png != null) await _copyImageToPhone(png);
+      },
     );
   }
 
@@ -1031,12 +1051,7 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     final label = files.length == 1
         ? files.first['name'] as String? ?? '1 file'
         : '${files.length} files';
-    messenger.showSnackBar(
-      SnackBar(
-        content: Text('Copied on the PC: $label'),
-        duration: const Duration(seconds: 4),
-      ),
-    );
+    showClipboardBanner(messenger, 'Copied on the PC: $label');
   }
 
   List<Map<String, dynamic>> _clipboardFiles() {
@@ -1270,6 +1285,10 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
     _micOn = false;
     final previous = _session;
     _session = null;
+    final window =
+        (previous?.stats.value['window_selected'] as num?)?.toInt() ?? 0;
+    if (window != 0) _restoreWindow = window;
+    _windowNoticeRev = 0;
     previous?.stats.removeListener(_onStatsChanged);
     previous?.dispose();
     if (mounted) setState(() {});
@@ -2452,6 +2471,13 @@ class _SessionPageState extends State<SessionPage> with WidgetsBindingObserver {
                         ],
                       );
                     },
+                  ),
+                if (_session != null)
+                  WindowPicker(
+                    stats: _session!.stats,
+                    loadWindows: () => _session?.windows() ?? const [],
+                    onRefresh: () => _session?.refreshWindows(),
+                    onSelect: (id) => _session?.selectWindow(id),
                   ),
                 const SizedBox(height: 12),
               ],

@@ -1045,6 +1045,53 @@ class NativeSession {
     );
   }
 
+  /// Asks the PC for its windows; `stats['window_lists']` counts the replies.
+  /// Only call when `stats['window_supported']` is true, which an older native
+  /// library never reports.
+  void refreshWindows() {
+    if (_handle == nullptr) return;
+    _lib.lookupFunction<
+      Int32 Function(Pointer<Void>),
+      int Function(Pointer<Void>)
+    >('pd_list_windows')(_handle);
+  }
+
+  /// Streams one window (id from [windows]), 0 for the whole screen.
+  void selectWindow(int id) {
+    if (_handle == nullptr) return;
+    _lib.lookupFunction<_DisplayC, _DisplayD>('pd_select_window')(_handle, id);
+  }
+
+  /// Newest window list from the PC, front to back.
+  List<Map<String, dynamic>> windows() {
+    if (_handle == nullptr) return const [];
+    final length = _lib
+        .lookupFunction<
+          Int32 Function(Pointer<Void>),
+          int Function(Pointer<Void>)
+        >('pd_window_list_len');
+    final read = _lib
+        .lookupFunction<
+          Int32 Function(Pointer<Void>, Pointer<Utf8>, IntPtr),
+          int Function(Pointer<Void>, Pointer<Utf8>, int)
+        >('pd_window_list');
+    final need = length(_handle);
+    if (need <= 0) return const [];
+    final buf = malloc<Uint8>(need);
+    try {
+      // A list that grew in between is skipped; the next reply reads it.
+      final written = read(_handle, buf.cast<Utf8>(), need);
+      if (written <= 0) return const [];
+      final list = jsonDecode(utf8.decode(buf.asTypedList(written))) as List;
+      return list.cast<Map<String, dynamic>>();
+    } catch (e) {
+      debugPrint('PD window list parse failed: $e');
+      return const [];
+    } finally {
+      malloc.free(buf);
+    }
+  }
+
   /// Asks the host to create (or remove) a virtual monitor at the controller's
   /// native resolution and refresh rate. Free feature; needs the host driver.
   void setVirtualDisplay({
